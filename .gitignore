@@ -6,3 +6,4 @@ node_modules/
 .testnet_keys.json
 *.log
 
+deploy.log
