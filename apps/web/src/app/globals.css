@@ -45,3 +45,10 @@ td, th { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); 
 .kv div { background: #0a0e13; border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
 .kv b { display: block; font-size: 1.15rem; }
 footer { margin-top: 40px; color: var(--dim); font-size: 0.82rem; }
+.form-row { display: grid; grid-template-columns: 2fr 1.2fr auto; gap: 10px; align-items: end; margin-top: 12px; }
+@media (max-width: 720px) { .form-row { grid-template-columns: 1fr; } }
+label.lbl { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: var(--dim); }
+input.inp { background: #070a0f; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; font-size: 0.88rem; width: 100%; }
+.presets { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.presets button { padding: 5px 10px; font-size: 0.78rem; font-weight: 600; }
+pre.json { background: #070a0f; border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 12px; overflow: auto; max-height: 180px; color: #b7d7c9; }
