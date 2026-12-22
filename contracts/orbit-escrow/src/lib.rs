@@ -1,14 +1,18 @@
 #![no_std]
-//! Orbit Escrow — SLA-bonded pay-per-call escrow for AI agents on Stellar Protocol 30.
+//! Orbit Escrow v2 — Hardened, SLA-bonded pay-per-call escrow for AI agents on Stellar Protocol 30.
 //!
-//! * Payer locks `price` for one API call.
-//! * A verifier signs the call outcome with a post-quantum ML-DSA-44 key (CAP-0087).
-//! * Good outcome  -> provider is paid.
-//! * Bad outcome (SLA breach / error) -> payer is refunded AND part of the provider's bond is slashed to the payer.
-//! * No outcome before expiry -> payer reclaims funds.
+//! * Payer locks `price` (with `max_price` slippage guard) for one API call,
+//!   or uses a provider-sponsored free trial (`lock_sponsored`) from a hard-capped promo pool.
+//! * A verifier signs the call outcome with a post-quantum ML-DSA-44 key (CAP-0087),
+//!   domain-separated by network_id + contract_address + escrow_id.
+//! * Good outcome -> provider is paid.
+//! * Bad outcome (SLA breach / bad data) -> payer is refunded AND 2x call price is slashed
+//!   from the provider's bond (for sponsored trials, refund + slash replenish the promo pool
+//!   to prevent Sybil profit farming).
+//! * No outcome before expiry -> payer (or promo pool) reclaims funds.
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Bytes,
-    BytesN, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address,
+    Bytes, BytesN, Env,
 };
 
 #[contracterror]
@@ -26,6 +30,10 @@ pub enum Error {
     BudgetExceeded = 9,
     Paused = 10,
     BondTooLow = 11,
+    PriceSlippage = 12,
+    PromoExhausted = 13,
+    PromoLimitReached = 14,
+    Unauthorized = 15,
 }
 
 #[contracttype]
@@ -38,6 +46,8 @@ pub enum Key {
     Provider(Address),
     Escrow(u64),
     Budget(Address),
+    Promo(Address),
+    PromoUsed(Address, Address),
 }
 
 #[contracttype]
@@ -49,6 +59,13 @@ pub struct Provider {
     pub paused: bool,
     pub served: u32,
     pub breached: u32,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct Promo {
+    pub pool: i128,
+    pub per_wallet: u32,
 }
 
 #[contracttype]
@@ -70,6 +87,7 @@ pub struct Escrow {
     pub expires_ledger: u32,
     pub state: State,
     pub slashed: i128,
+    pub sponsored: bool,
 }
 
 #[contractevent]
@@ -79,6 +97,7 @@ pub struct Locked {
     pub payer: Address,
     pub provider: Address,
     pub amount: i128,
+    pub sponsored: bool,
 }
 
 #[contractevent]
@@ -89,8 +108,11 @@ pub struct Settled {
     pub slashed: i128,
 }
 
-/// Percent of the bond (capped at the escrow amount x 2) slashed on a breach.
+/// Bond slashed on an SLA breach = min(provider.bond, escrow.amount * SLASH_MULTIPLIER).
 const SLASH_MULTIPLIER: i128 = 2;
+/// TTL extension parameters (~7 days threshold, ~30 days target at 5s/ledger).
+const TTL_THRESHOLD: u32 = 120_960;
+const TTL_EXTEND: u32 = 518_400;
 
 #[contract]
 pub struct OrbitEscrow;
@@ -98,6 +120,14 @@ pub struct OrbitEscrow;
 fn token_client(env: &Env) -> token::Client<'_> {
     let t: Address = env.storage().instance().get(&Key::Token).unwrap();
     token::Client::new(env, &t)
+}
+
+fn bump_instance(env: &Env) {
+    env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
+}
+
+fn bump_persistent(env: &Env, key: &Key) {
+    env.storage().persistent().extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND);
 }
 
 #[contractimpl]
@@ -110,6 +140,7 @@ impl OrbitEscrow {
         env.storage().instance().set(&Key::Token, &token);
         env.storage().instance().set(&Key::PqKey, &pq_key);
         env.storage().instance().set(&Key::Next, &1u64);
+        bump_instance(&env);
         Ok(())
     }
 
@@ -118,10 +149,13 @@ impl OrbitEscrow {
         let admin: Address = env.storage().instance().get(&Key::Admin).ok_or(Error::NotInit)?;
         admin.require_auth();
         env.storage().instance().set(&Key::PqKey, &pq_key);
+        bump_instance(&env);
         Ok(())
     }
 
-    /// Provider lists a service and posts a bond that backs its SLA.
+    /// Provider lists/updates a service and posts a bond backing its SLA.
+    /// Security fix (Audit #1): preserves `paused` state on re-registration so a paused
+    /// provider can NEVER self-unpause to bypass the admin kill-switch.
     pub fn register_provider(
         env: Env,
         provider: Address,
@@ -130,27 +164,84 @@ impl OrbitEscrow {
         bond: i128,
     ) -> Result<(), Error> {
         provider.require_auth();
-        if price <= 0 || max_latency_ms == 0 || bond < price * SLASH_MULTIPLIER {
+        let min_bond = price.checked_mul(SLASH_MULTIPLIER).ok_or(Error::BadParams)?;
+        let key = Key::Provider(provider.clone());
+        let prev: Option<Provider> = env.storage().persistent().get(&key);
+        let (served, breached, old_bond, paused) = match prev {
+            Some(p) => (p.served, p.breached, p.bond, p.paused),
+            None => (0, 0, 0, false),
+        };
+        let total_bond = old_bond.checked_add(bond).ok_or(Error::BadParams)?;
+        if price <= 0 || max_latency_ms == 0 || bond < 0 || total_bond < min_bond {
             return Err(Error::BadParams);
         }
-        token_client(&env).transfer(&provider, &env.current_contract_address(), &bond);
-        let key = Key::Provider(provider);
-        let prev: Option<Provider> = env.storage().persistent().get(&key);
-        let (served, breached, old_bond) = match prev {
-            Some(p) => (p.served, p.breached, p.bond),
-            None => (0, 0, 0),
-        };
+        if bond > 0 {
+            token_client(&env).transfer(&provider, &env.current_contract_address(), &bond);
+        }
         env.storage().persistent().set(
             &key,
-            &Provider { price, max_latency_ms, bond: bond + old_bond, paused: false, served, breached },
+            &Provider { price, max_latency_ms, bond: total_bond, paused, served, breached },
         );
+        bump_persistent(&env, &key);
+        bump_instance(&env);
         Ok(())
     }
 
+    /// Replenish a provider's SLA bond without changing pricing or SLA settings.
+    pub fn top_up_bond(env: Env, provider: Address, amount: i128) -> Result<i128, Error> {
+        provider.require_auth();
+        if amount <= 0 {
+            return Err(Error::BadParams);
+        }
+        let key = Key::Provider(provider.clone());
+        let mut p: Provider = env.storage().persistent().get(&key).ok_or(Error::UnknownProvider)?;
+        p.bond = p.bond.checked_add(amount).ok_or(Error::BadParams)?;
+        token_client(&env).transfer(&provider, &env.current_contract_address(), &amount);
+        env.storage().persistent().set(&key, &p);
+        bump_persistent(&env, &key);
+        Ok(p.bond)
+    }
+
+    /// Provider or admin funds a hard-capped sponsored free-trial pool for first-time wallets.
+    pub fn fund_promo(
+        env: Env,
+        sponsor: Address,
+        provider: Address,
+        amount: i128,
+        per_wallet: u32,
+    ) -> Result<Promo, Error> {
+        sponsor.require_auth();
+        let admin: Address = env.storage().instance().get(&Key::Admin).ok_or(Error::NotInit)?;
+        if sponsor != provider && sponsor != admin {
+            return Err(Error::Unauthorized);
+        }
+        if amount <= 0 || per_wallet == 0 {
+            return Err(Error::BadParams);
+        }
+        if !env.storage().persistent().has(&Key::Provider(provider.clone())) {
+            return Err(Error::UnknownProvider);
+        }
+        let pkey = Key::Promo(provider);
+        let prev: Option<Promo> = env.storage().persistent().get(&pkey);
+        let new_pool = prev.map_or(0, |x| x.pool).checked_add(amount).ok_or(Error::BadParams)?;
+        let promo = Promo { pool: new_pool, per_wallet };
+        token_client(&env).transfer(&sponsor, &env.current_contract_address(), &amount);
+        env.storage().persistent().set(&pkey, &promo);
+        bump_persistent(&env, &pkey);
+        bump_instance(&env);
+        Ok(promo)
+    }
+
     /// Payer-side spending guard: max amount per single call (0 = no limit).
-    pub fn set_budget(env: Env, payer: Address, per_call_max: i128) {
+    pub fn set_budget(env: Env, payer: Address, per_call_max: i128) -> Result<(), Error> {
         payer.require_auth();
-        env.storage().persistent().set(&Key::Budget(payer), &per_call_max);
+        if per_call_max < 0 {
+            return Err(Error::BadParams);
+        }
+        let key = Key::Budget(payer);
+        env.storage().persistent().set(&key, &per_call_max);
+        bump_persistent(&env, &key);
+        Ok(())
     }
 
     /// Admin kill-switch for a misbehaving provider.
@@ -161,18 +252,24 @@ impl OrbitEscrow {
         let mut p: Provider = env.storage().persistent().get(&key).ok_or(Error::UnknownProvider)?;
         p.paused = paused;
         env.storage().persistent().set(&key, &p);
+        bump_persistent(&env, &key);
         Ok(())
     }
 
+    /// Lock funds for a paid API call.
+    /// Security fixes:
+    /// - Audit #2: enforces `p.bond >= p.price * SLASH_MULTIPLIER` (`BondTooLow`).
+    /// - Audit #3: enforces `p.price <= max_price` (`PriceSlippage`) to block front-run price hikes.
     pub fn lock(
         env: Env,
         payer: Address,
         provider: Address,
         request_hash: BytesN<32>,
         timeout_ledgers: u32,
+        max_price: i128,
     ) -> Result<u64, Error> {
         payer.require_auth();
-        if timeout_ledgers == 0 || timeout_ledgers > 17_280 {
+        if timeout_ledgers == 0 || timeout_ledgers > 17_280 || max_price <= 0 {
             return Err(Error::BadParams);
         }
         let p: Provider = env
@@ -182,6 +279,13 @@ impl OrbitEscrow {
             .ok_or(Error::UnknownProvider)?;
         if p.paused {
             return Err(Error::Paused);
+        }
+        let required_bond = p.price.checked_mul(SLASH_MULTIPLIER).ok_or(Error::BadParams)?;
+        if p.bond < required_bond {
+            return Err(Error::BondTooLow);
+        }
+        if p.price > max_price {
+            return Err(Error::PriceSlippage);
         }
         let cap: i128 = env.storage().persistent().get(&Key::Budget(payer.clone())).unwrap_or(0);
         if cap > 0 && p.price > cap {
@@ -198,14 +302,82 @@ impl OrbitEscrow {
             expires_ledger: env.ledger().sequence() + timeout_ledgers,
             state: State::Open,
             slashed: 0,
+            sponsored: false,
         };
-        env.storage().persistent().set(&Key::Escrow(id), &e);
-        Locked { id, payer, provider, amount: p.price }.publish(&env);
+        let ekey = Key::Escrow(id);
+        env.storage().persistent().set(&ekey, &e);
+        bump_persistent(&env, &ekey);
+        bump_instance(&env);
+        Locked { id, payer, provider, amount: p.price, sponsored: false }.publish(&env);
         Ok(id)
     }
 
-    /// Settle with a verifier-signed outcome. `ok` = provider returned a valid response.
-    /// Reverts if the ML-DSA-44 signature does not verify.
+    /// Lock a free-trial call funded from the provider's hard-capped promo pool.
+    /// Full SLA + ML-DSA-44 + bond-slashing rules still apply.
+    pub fn lock_sponsored(
+        env: Env,
+        caller: Address,
+        provider: Address,
+        request_hash: BytesN<32>,
+        timeout_ledgers: u32,
+    ) -> Result<u64, Error> {
+        caller.require_auth();
+        if timeout_ledgers == 0 || timeout_ledgers > 17_280 {
+            return Err(Error::BadParams);
+        }
+        let p: Provider = env
+            .storage()
+            .persistent()
+            .get(&Key::Provider(provider.clone()))
+            .ok_or(Error::UnknownProvider)?;
+        if p.paused {
+            return Err(Error::Paused);
+        }
+        let required_bond = p.price.checked_mul(SLASH_MULTIPLIER).ok_or(Error::BadParams)?;
+        if p.bond < required_bond {
+            return Err(Error::BondTooLow);
+        }
+        let pkey = Key::Promo(provider.clone());
+        let mut promo: Promo = env.storage().persistent().get(&pkey).ok_or(Error::PromoExhausted)?;
+        if promo.pool < p.price {
+            return Err(Error::PromoExhausted);
+        }
+        let ukey = Key::PromoUsed(caller.clone(), provider.clone());
+        let used: u32 = env.storage().persistent().get(&ukey).unwrap_or(0);
+        if used >= promo.per_wallet {
+            return Err(Error::PromoLimitReached);
+        }
+        promo.pool -= p.price;
+        env.storage().persistent().set(&pkey, &promo);
+        env.storage().persistent().set(&ukey, &(used + 1));
+        bump_persistent(&env, &pkey);
+        bump_persistent(&env, &ukey);
+
+        let id: u64 = env.storage().instance().get(&Key::Next).ok_or(Error::NotInit)?;
+        env.storage().instance().set(&Key::Next, &(id + 1));
+        let e = Escrow {
+            payer: caller.clone(),
+            provider: provider.clone(),
+            amount: p.price,
+            request_hash,
+            expires_ledger: env.ledger().sequence() + timeout_ledgers,
+            state: State::Open,
+            slashed: 0,
+            sponsored: true,
+        };
+        let ekey = Key::Escrow(id);
+        env.storage().persistent().set(&ekey, &e);
+        bump_persistent(&env, &ekey);
+        bump_instance(&env);
+        Locked { id, payer: caller, provider, amount: p.price, sponsored: true }.publish(&env);
+        Ok(id)
+    }
+
+    /// Settle with a verifier-signed ML-DSA-44 outcome.
+    /// Security fixes:
+    /// - Audit #4: domain-binds `current_contract_address()` into the signed message.
+    /// - CEI pattern: all state mutations are committed before external token transfers.
+    /// - Anti-Sybil: for sponsored trials, breach refunds + bond slash replenish the promo pool.
     pub fn settle(
         env: Env,
         id: u64,
@@ -214,7 +386,8 @@ impl OrbitEscrow {
         ok: bool,
         signature: BytesN<2420>,
     ) -> Result<State, Error> {
-        let mut e: Escrow = env.storage().persistent().get(&Key::Escrow(id)).ok_or(Error::UnknownEscrow)?;
+        let ekey = Key::Escrow(id);
+        let mut e: Escrow = env.storage().persistent().get(&ekey).ok_or(Error::UnknownEscrow)?;
         if e.state != State::Open {
             return Err(Error::NotOpen);
         }
@@ -223,42 +396,77 @@ impl OrbitEscrow {
         }
         let pq: BytesN<1312> = env.storage().instance().get(&Key::PqKey).ok_or(Error::NotInit)?;
         let msg = attestation(&env, id, &e.request_hash, &response_hash, latency_ms, ok);
-        env.crypto().ml_dsa_44_verify(&pq, &msg, &signature, &Bytes::from_slice(&env, b"orbit-v1"));
+        env.crypto().ml_dsa_44_verify(&pq, &msg, &signature, &Bytes::from_slice(&env, b"orbit-v2"));
 
         let pkey = Key::Provider(e.provider.clone());
         let mut p: Provider = env.storage().persistent().get(&pkey).ok_or(Error::UnknownProvider)?;
         let tc = token_client(&env);
         let me = env.current_contract_address();
+
         if ok && latency_ms <= p.max_latency_ms {
-            tc.transfer(&me, &e.provider, &e.amount);
             p.served += 1;
             e.state = State::Released;
+            env.storage().persistent().set(&pkey, &p);
+            env.storage().persistent().set(&ekey, &e);
+            bump_persistent(&env, &pkey);
+            bump_persistent(&env, &ekey);
+            tc.transfer(&me, &e.provider, &e.amount);
         } else {
             let slash = core::cmp::min(p.bond, e.amount * SLASH_MULTIPLIER);
-            tc.transfer(&me, &e.payer, &(e.amount + slash));
             p.bond -= slash;
             p.breached += 1;
             e.slashed = slash;
             e.state = State::Refunded;
+            env.storage().persistent().set(&pkey, &p);
+            env.storage().persistent().set(&ekey, &e);
+            bump_persistent(&env, &pkey);
+            bump_persistent(&env, &ekey);
+
+            if e.sponsored {
+                let pr_key = Key::Promo(e.provider.clone());
+                let mut promo: Promo = env
+                    .storage()
+                    .persistent()
+                    .get(&pr_key)
+                    .unwrap_or(Promo { pool: 0, per_wallet: 1 });
+                promo.pool += e.amount + slash;
+                env.storage().persistent().set(&pr_key, &promo);
+                bump_persistent(&env, &pr_key);
+            } else {
+                tc.transfer(&me, &e.payer, &(e.amount + slash));
+            }
         }
-        env.storage().persistent().set(&pkey, &p);
-        env.storage().persistent().set(&Key::Escrow(id), &e);
         Settled { id, state: e.state as u32, slashed: e.slashed }.publish(&env);
         Ok(e.state)
     }
 
-    /// No signed outcome in time: payer takes the money back (no slash, provider may be offline).
+    /// No signed outcome in time: payer (or promo pool) takes the money back.
     pub fn reclaim(env: Env, id: u64) -> Result<(), Error> {
-        let mut e: Escrow = env.storage().persistent().get(&Key::Escrow(id)).ok_or(Error::UnknownEscrow)?;
+        let ekey = Key::Escrow(id);
+        let mut e: Escrow = env.storage().persistent().get(&ekey).ok_or(Error::UnknownEscrow)?;
         if e.state != State::Open {
             return Err(Error::NotOpen);
         }
         if env.ledger().sequence() <= e.expires_ledger {
             return Err(Error::NotExpired);
         }
-        token_client(&env).transfer(&env.current_contract_address(), &e.payer, &e.amount);
         e.state = State::Reclaimed;
-        env.storage().persistent().set(&Key::Escrow(id), &e);
+        env.storage().persistent().set(&ekey, &e);
+        bump_persistent(&env, &ekey);
+
+        if e.sponsored {
+            let pr_key = Key::Promo(e.provider.clone());
+            let mut promo: Promo = env
+                .storage()
+                .persistent()
+                .get(&pr_key)
+                .unwrap_or(Promo { pool: 0, per_wallet: 1 });
+            promo.pool += e.amount;
+            env.storage().persistent().set(&pr_key, &promo);
+            bump_persistent(&env, &pr_key);
+        } else {
+            token_client(&env).transfer(&env.current_contract_address(), &e.payer, &e.amount);
+        }
         Settled { id, state: e.state as u32, slashed: 0 }.publish(&env);
         Ok(())
     }
@@ -271,7 +479,19 @@ impl OrbitEscrow {
         env.storage().persistent().get(&Key::Provider(provider))
     }
 
-    /// Exposed so off-chain verifiers sign exactly what the contract checks.
+    pub fn promo(env: Env, provider: Address) -> Option<Promo> {
+        env.storage().persistent().get(&Key::Promo(provider))
+    }
+
+    pub fn promo_used(env: Env, caller: Address, provider: Address) -> u32 {
+        env.storage().persistent().get(&Key::PromoUsed(caller, provider)).unwrap_or(0)
+    }
+
+    pub fn next_id(env: Env) -> u64 {
+        env.storage().instance().get(&Key::Next).unwrap_or(1)
+    }
+
+    /// Exposed so off-chain verifiers sign the exact canonical bytes checked on-chain.
     pub fn attestation_message(
         env: Env,
         id: u64,
@@ -292,8 +512,9 @@ fn attestation(
     latency_ms: u32,
     ok: bool,
 ) -> Bytes {
-    let mut m = Bytes::from_slice(env, b"ORBIT1");
+    let mut m = Bytes::from_slice(env, b"ORBIT2");
     m.append(&Bytes::from_array(env, &env.ledger().network_id().to_array()));
+    m.append(&env.current_contract_address().to_xdr(env));
     m.append(&Bytes::from_array(env, &id.to_be_bytes()));
     m.append(&Bytes::from_array(env, &request_hash.to_array()));
     m.append(&Bytes::from_array(env, &response_hash.to_array()));
