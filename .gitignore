@@ -9,6 +9,7 @@ node_modules/
 deploy.log
 
 video/out/
+video/out_v2/
 video/build.log
 
 UPGRADE_PLAN.md

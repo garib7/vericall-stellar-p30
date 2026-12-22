@@ -79,13 +79,29 @@ def dur(p: Path) -> float:
 
 
 async def make_audio() -> dict[str, float]:
+    """Use one consistent voice across all segments (edge_tts first, fallback all-gTTS)."""
+    from gtts import gTTS
     d: dict[str, float] = {}
+    edge_ok = True
     for name, text in SEGS:
         mp3 = OUT / f"{name}.mp3"
-        comm = edge_tts.Communicate(text, VOICE, rate="+4%")
-        await comm.save(str(mp3))
-        d[name] = dur(mp3)
-        print(f"audio {name}: {d[name]:.2f}s", flush=True)
+        try:
+            comm = edge_tts.Communicate(text, VOICE, rate="+4%")
+            await comm.save(str(mp3))
+            d[name] = dur(mp3)
+            print(f"audio {name} (edge_tts): {d[name]:.2f}s", flush=True)
+            await asyncio.sleep(1.5)
+        except Exception as e:
+            print(f"edge_tts failed for {name} ({type(e).__name__}); switching ALL segments to gTTS for uniform voice", flush=True)
+            edge_ok = False
+            break
+    if not edge_ok:
+        d = {}
+        for name, text in SEGS:
+            mp3 = OUT / f"{name}.mp3"
+            gTTS(text=text, lang="en", tld="com", slow=False).save(str(mp3))
+            d[name] = dur(mp3)
+            print(f"audio {name} (gTTS): {d[name]:.2f}s", flush=True)
     return d
 
 
