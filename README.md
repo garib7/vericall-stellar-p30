@@ -40,7 +40,7 @@ Raw run log: [docs/E2E_RUN_2026-12-22.md](docs/E2E_RUN_2026-12-22.md)
 - `apps/web` — Next.js app: live scenario console + API (`/api/run`, `/api/reclaim`, `/api/state`, `/api/providers/{oracle,weather}`)
 - `scripts/deploy-testnet.mjs` — one-command Testnet deploy (builds, funds, deploys, registers providers)
 
-## Run it yourself
+## How to run
 ```bash
 node scripts/deploy-testnet.mjs        # needs Rust + stellar CLI; writes apps/web/.env.local
 cd apps/web && npm install && npm run dev
