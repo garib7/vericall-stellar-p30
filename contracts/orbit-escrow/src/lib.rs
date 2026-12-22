@@ -110,9 +110,9 @@ pub struct Settled {
 
 /// Bond slashed on an SLA breach = min(provider.bond, escrow.amount * SLASH_MULTIPLIER).
 const SLASH_MULTIPLIER: i128 = 2;
-/// TTL extension parameters (~7 days threshold, ~30 days target at 5s/ledger).
-const TTL_THRESHOLD: u32 = 120_960;
-const TTL_EXTEND: u32 = 518_400;
+/// TTL extension parameters (~1 day threshold, ~6 days target at 5s/ledger; keeps Soroban rent fees minimal).
+const TTL_THRESHOLD: u32 = 17_280;
+const TTL_EXTEND: u32 = 100_000;
 
 #[contract]
 pub struct OrbitEscrow;

@@ -29,13 +29,15 @@ export async function POST(req: Request) {
     const before = await xlmBalance(agent.publicKey());
     const requestHash = sha256(JSON.stringify({ name, fault, ts: Date.now(), n: Math.random() }));
 
-    // 1. lock funds (timeout ~4 min worth of ledgers is plenty; forge tests use a short one)
+    // 1. lock funds (with v2 max_price slippage guard)
     const timeout = fault === "forge" ? 4 : 120;
+    const maxPrice = name === "oracle" ? 5_000_000 : 3_500_000;
     const lock = await invoke(agent, "lock", [
       sc.addr(agent.publicKey()),
       sc.addr(provider),
       sc.bytes(requestHash),
       sc.u32(timeout),
+      sc.i128(maxPrice),
     ]);
     const id = BigInt(lock.value as bigint);
     steps.push({ step: `Escrow #${id} locked`, tx: lock.hash, url: explorerTx(lock.hash) });

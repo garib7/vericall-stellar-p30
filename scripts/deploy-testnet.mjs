@@ -82,11 +82,13 @@ const contractId = sh("stellar", ["contract", "deploy", "--wasm", wasm, "--sourc
 console.log(`  contract ${contractId}`);
 const sac = Asset.native().contractId(PASS);
 
-console.log("5/6 init + register providers");
+console.log("5/6 init + register providers + fund promo pools");
 await invoke(admin, contractId, "init", [addr(admin.publicKey()), addr(sac), nativeToScVal(Buffer.from(publicKey), { type: "bytes" })]);
 const bond = 500_000_000; // 50 XLM
 const txO = await invoke(oracle, contractId, "register_provider", [addr(oracle.publicKey()), i128(5_000_000), u32(3500), i128(bond)]);
 const txW = await invoke(weather, contractId, "register_provider", [addr(weather.publicKey()), i128(3_500_000), u32(5000), i128(bond)]);
+const txPromoO = await invoke(oracle, contractId, "fund_promo", [addr(oracle.publicKey()), addr(oracle.publicKey()), i128(200_000_000), u32(2)]);
+const txPromoW = await invoke(weather, contractId, "fund_promo", [addr(weather.publicKey()), addr(weather.publicKey()), i128(140_000_000), u32(2)]);
 
 console.log("6/6 write config");
 const env = [
@@ -94,6 +96,7 @@ const env = [
   `NEXT_PUBLIC_XLM_SAC=${sac}`,
   `NEXT_PUBLIC_ORACLE_PROVIDER=${oracle.publicKey()}`,
   `NEXT_PUBLIC_WEATHER_PROVIDER=${weather.publicKey()}`,
+  `ORBIT_ADMIN_SECRET=${admin.secret()}`,
   `ORBIT_AGENT_SECRET=${agent.secret()}`,
   `ORBIT_PQ_SEED_HEX=${seedHex}`,
   "",
@@ -106,12 +109,13 @@ fs.writeFileSync(
     {
       network: "testnet",
       protocol: 30,
+      version: "v2-hardened",
       contractId,
       nativeXlmSac: sac,
       admin: admin.publicKey(),
       agent: agent.publicKey(),
       providers: { oracle: oracle.publicKey(), weather: weather.publicKey() },
-      registerTx: { oracle: txO, weather: txW },
+      registerTx: { oracle: txO, weather: txW, promoOracle: txPromoO, promoWeather: txPromoW },
       pqPublicKeySha256: crypto.createHash("sha256").update(publicKey).digest("hex"),
       deployedAt: new Date().toISOString(),
     },
