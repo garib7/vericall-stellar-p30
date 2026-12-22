@@ -7,3 +7,6 @@ node_modules/
 *.log
 
 deploy.log
+
+video/out/
+video/build.log

@@ -4,6 +4,7 @@
 Built for *Stellar Hacks: Full Orbit*. All code in this repository was written during the submission period (started 2026-12-22).
 
 **Live app (public, real Testnet transactions): https://orbit-escrow-stellar.vercel.app**
+**Demo video (1m 45s, live Testnet run): https://youtu.be/bt_PBhLI9rc**
 
 ## The problem
 AI agents will buy data and APIs by the call (x402-style). Today the buyer pays first and *hopes*. If the API is slow, wrong or down, the money is gone.
