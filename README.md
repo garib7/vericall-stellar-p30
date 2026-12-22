@@ -5,7 +5,7 @@ Built for *Stellar Hacks: Full Orbit*. All code in this repository was written d
 
 - **Live app (real Testnet transactions):** https://orbit-escrow-stellar.vercel.app
 - **Machine-readable x402 manifest:** https://orbit-escrow-stellar.vercel.app/.well-known/x402
-- **Demo video (live Testnet run):** https://youtu.be/bt_PBhLI9rc
+- **Demo video (live Testnet run):** https://youtu.be/mVNTCTFqzJE
 - **Security audit & threat model:** [SECURITY.md](SECURITY.md)
 
 ## The problem
