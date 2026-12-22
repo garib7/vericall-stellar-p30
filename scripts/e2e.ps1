@@ -5,7 +5,7 @@ foreach ($c in $cases) {
   $body = @{ provider = $c[0]; fault = $c[1] } | ConvertTo-Json -Compress
   $tmp = [IO.Path]::GetTempFileName()
   Set-Content -Path $tmp -Value $body -NoNewline
-  $j = curl.exe -s -m 150 -X POST http://localhost:3100/api/run -H "content-type: application/json" --data-binary "@$tmp"
+  $j = curl.exe -s -m 150 -X POST "$($env:ORBIT_URL)/api/run" -H "content-type: application/json" --data-binary "@$tmp"
   Remove-Item $tmp
   try {
     $o = $j | ConvertFrom-Json
@@ -15,3 +15,4 @@ foreach ($c in $cases) {
 }
 $out | Out-File -Encoding utf8 d:\Hackathons\Stellar_VeriCall_Orbit\e2e.log
 $out
+

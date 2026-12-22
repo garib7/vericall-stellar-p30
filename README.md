@@ -3,6 +3,8 @@
 **Post-quantum, SLA-bonded pay-per-call escrow for AI agents on Stellar (Protocol 30).**
 Built for *Stellar Hacks: Full Orbit*. All code in this repository was written during the submission period (started 2026-12-22).
 
+**Live app (public, real Testnet transactions): https://orbit-escrow-stellar.vercel.app**
+
 ## The problem
 AI agents will buy data and APIs by the call (x402-style). Today the buyer pays first and *hopes*. If the API is slow, wrong or down, the money is gone.
 
@@ -28,6 +30,8 @@ AI agents will buy data and APIs by the call (x402-style). Today the buyer pays 
 | 7 | Sensor drift +18 °C (spread 19 °C > 3 °C) | Refunded + bond slashed | [settle](https://stellar.expert/explorer/testnet/tx/c52149eb6aa30ea7e628699d53870ece6136ef80f18fb5db8cad0f6f8ce2e986) |
 | 8 | **1 bit flipped** in the PQ signature | Contract rejects: `Error(Crypto, InvalidInput)` | lock [tx](https://stellar.expert/explorer/testnet/tx/314809da35d647df33228740fef2b01d74cafeb3fd3522bc8dc6e9a303f525ed) |
 | 8 | …then payer reclaims after expiry | Reclaimed | [reclaim](https://stellar.expert/explorer/testnet/tx/4b2a3064e6e6390eaa441c19195cf2c866eb63f2b9742a36d71a6b46826db527) |
+
+The same 5 scenarios were re-run against the deployed Vercel app (iad1): escrows #9-#13, e.g. [#9 released](https://stellar.expert/explorer/testnet/tx/1697d9e919decbf932d8558ceae6879d6f7848bd3e7c30677cba3b14faf257e2), [#11 slow provider refunded + slashed](https://stellar.expert/explorer/testnet/tx/6129fd358f47d604a43da1065f973f653236cbb94fb0320ed92957425e948059), [#12 sensor drift refunded](https://stellar.expert/explorer/testnet/tx/5b7c3a9ca99cc969cb27172f17559aed2aa8ff264f52d144aefcf1ccf3c816b1), #13 forged signature rejected.
 
 Raw run log: [docs/E2E_RUN_2026-12-22.md](docs/E2E_RUN_2026-12-22.md)
 
