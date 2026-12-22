@@ -59,3 +59,18 @@ pre.json { background: #070a0f; border: 1px solid var(--line); border-radius: 8p
 .pill-ok { color: var(--accent); font-weight: 700; font-size: 0.78rem; }
 .pill-bad { color: var(--bad); font-weight: 700; font-size: 0.78rem; }
 button.warn { background: var(--warn); color: #1b1102; }
+.header-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+@media (max-width: 720px) { .header-actions { align-items: flex-start; } }
+.wallet-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sm-btn { padding: 5px 10px; font-size: 0.78rem; font-weight: 600; }
+.mode-toggle { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.chip { background: transparent; color: var(--dim); border: 0; border-radius: 0; padding: 5px 10px; font-size: 0.76rem; font-weight: 600; cursor: pointer; }
+.chip.active { background: #123d2e; color: var(--accent); }
+.wallet-pill { color: var(--accent); border-color: #1f4f3c; }
+.wallet-err { margin: 8px 0 0; font-size: 0.8rem; color: var(--warn); }
+.panel-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+.panel-head h2 { margin: 0; }
+.table-wrap { width: 100%; overflow-x: auto; }
+.tag-promo { color: var(--accent); font-size: 0.78rem; font-weight: 600; }
+.badge.Open { background: #152538; color: #7cb8ff; }
+.badge.Reclaimed { background: #222933; color: var(--dim); }

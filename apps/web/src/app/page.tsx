@@ -17,6 +17,21 @@ type RunResult = {
   error?: string;
 };
 
+type EscrowEntry = {
+  id: string;
+  payer: string;
+  provider: string;
+  providerName: string;
+  amountStroops: string;
+  amountXlm: number;
+  slashedStroops: string;
+  slashedXlm: number;
+  state: string;
+  sponsored: boolean;
+  expiresLedger: number;
+  requestHash: string;
+};
+
 const CUSTOM_PRESETS = [
   { label: "USD → TRY Rate", url: "https://open.er-api.com/v6/latest/USD", fields: "result, rates.TRY" },
   { label: "CoinGecko BTC", url: "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd", fields: "bitcoin.usd" },
@@ -33,30 +48,113 @@ const SCENARIOS = [
 ] as const;
 
 const xlm = (s: string) => (Number(s) / 1e7).toFixed(4);
+const shortAddr = (a: string) => (a && a.length > 12 ? `${a.slice(0, 5)}…${a.slice(-4)}` : a);
 
 export default function Home() {
   const [busy, setBusy] = useState<string | null>(null);
   const [res, setRes] = useState<RunResult | null>(null);
   const [state, setState] = useState<any>(null);
+  const [escrows, setEscrows] = useState<EscrowEntry[]>([]);
   const [reclaim, setReclaim] = useState<string>("");
   const [customUrl, setCustomUrl] = useState<string>(CUSTOM_PRESETS[0].url);
   const [customFields, setCustomFields] = useState<string>(CUSTOM_PRESETS[0].fields);
   const [budgetXlm, setBudgetXlm] = useState<string>("0.1");
   const [ctrlMsg, setCtrlMsg] = useState<{ text: string; url?: string; bad?: boolean } | null>(null);
 
+  // Wallet mode: 1-click Demo Agent (default) or user-signed Freighter Wallet
+  const [walletMode, setWalletMode] = useState<"demo" | "freighter">("demo");
+  const [walletAddr, setWalletAddr] = useState<string>("");
+  const [walletNet, setWalletNet] = useState<string>("");
+  const [walletErr, setWalletErr] = useState<string>("");
+
   const refresh = useCallback(async () => {
     try {
-      setState(await (await fetch("/api/state")).json());
+      const [sRes, eRes] = await Promise.all([
+        fetch("/api/state").then((r) => r.json()),
+        fetch("/api/escrows?limit=10").then((r) => r.json()),
+      ]);
+      setState(sRes);
+      if (Array.isArray(eRes?.escrows)) setEscrows(eRes.escrows);
     } catch {}
   }, []);
   useEffect(() => { refresh(); }, [refresh]);
 
-  async function run(s: (typeof SCENARIOS)[number]) {
-    setBusy(s.id); setRes(null); setReclaim("");
+  async function connectFreighter() {
+    setWalletErr("");
     try {
-      const r = await fetch("/api/run", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider: s.provider, fault: s.fault }) });
-      setRes(await r.json());
-    } catch (e) { setRes({ error: String(e) } as RunResult); }
+      const api = await import("@stellar/freighter-api");
+      const conn = await api.isConnected();
+      if (!conn.isConnected) {
+        setWalletErr("Freighter extension not detected. Install Freighter or keep Demo Agent mode.");
+        return;
+      }
+      const access = await api.requestAccess();
+      if (access.error) {
+        setWalletErr(access.error.message || "Freighter access rejected.");
+        return;
+      }
+      const net = await api.getNetworkDetails();
+      setWalletAddr(access.address);
+      setWalletNet(net.network || "");
+      setWalletMode("freighter");
+      if (net.network && net.network.toUpperCase() !== "TESTNET") {
+        setWalletErr(`Freighter is on ${net.network}. Switch to TESTNET to sign Orbit Escrow transactions.`);
+      }
+    } catch (e) {
+      setWalletErr((e as Error).message || String(e));
+    }
+  }
+
+  function disconnectFreighter() {
+    setWalletAddr("");
+    setWalletNet("");
+    setWalletErr("");
+    setWalletMode("demo");
+  }
+
+  async function runViaFreighter(provider: "oracle" | "weather", fault: "none" | "slow" | "drift" | "forge", sponsored = false) {
+    const prep = await fetch("/api/wallet/prepare-lock", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ payer: walletAddr, provider, fault, sponsored }),
+    }).then((r) => r.json());
+    if (prep.error) throw new Error(prep.error);
+
+    const api = await import("@stellar/freighter-api");
+    const signed = await api.signTransaction(prep.xdr, {
+      networkPassphrase: prep.networkPassphrase,
+      address: walletAddr,
+    });
+    if (signed.error) throw new Error(signed.error.message || "Transaction signing canceled.");
+
+    return await fetch("/api/wallet/complete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        signedXdr: signed.signedTxXdr,
+        provider,
+        fault,
+        sponsored,
+        payer: walletAddr,
+        requestHashHex: prep.requestHashHex,
+      }),
+    }).then((r) => r.json());
+  }
+
+  async function run(s: (typeof SCENARIOS)[number]) {
+    setBusy(s.id); setRes(null); setReclaim(""); setCtrlMsg(null);
+    try {
+      if (walletMode === "freighter" && walletAddr) {
+        setRes(await runViaFreighter(s.provider, s.fault, false));
+      } else {
+        const r = await fetch("/api/run", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: s.provider, fault: s.fault }),
+        });
+        setRes(await r.json());
+      }
+    } catch (e) { setRes({ error: (e as Error).message || String(e) } as RunResult); }
     setBusy(null); refresh();
   }
 
@@ -110,17 +208,20 @@ export default function Home() {
   async function runSponsored(provider: "oracle" | "weather") {
     setBusy(`promo-${provider}`); setRes(null); setCtrlMsg(null);
     try {
-      const r = await (await fetch("/api/controls", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "run_sponsored", provider }),
-      })).json();
+      const r =
+        walletMode === "freighter" && walletAddr
+          ? await runViaFreighter(provider, "none", true)
+          : await (await fetch("/api/controls", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ action: "run_sponsored", provider }),
+            })).json();
       if (r.error) {
         setCtrlMsg({ text: `Sponsored call blocked on-chain: ${r.error}`, bad: true });
       } else {
         setRes(r);
       }
-    } catch (e) { setCtrlMsg({ text: String(e), bad: true }); }
+    } catch (e) { setCtrlMsg({ text: (e as Error).message || String(e), bad: true }); }
     setBusy(null); refresh();
   }
 
@@ -143,8 +244,25 @@ export default function Home() {
           <h1>Orbit <span>Escrow</span></h1>
           <p className="tag">AI agents pay per API call. A quantum-safe verifier signs what really happened, Stellar checks the signature on-chain, and providers that break their promise lose their bond.</p>
         </div>
-        <span className="pill mono">Stellar Testnet · Protocol 30 · ML-DSA-44</span>
+        <div className="header-actions">
+          <span className="pill mono">Stellar Testnet · Protocol 30 · ML-DSA-44</span>
+          <div className="wallet-bar">
+            {walletAddr ? (
+              <>
+                <span className="mode-toggle">
+                  <button className={walletMode === "demo" ? "chip active" : "chip"} onClick={() => setWalletMode("demo")}>Demo Agent</button>
+                  <button className={walletMode === "freighter" ? "chip active" : "chip"} onClick={() => setWalletMode("freighter")}>Freighter</button>
+                </span>
+                <span className="pill mono wallet-pill">{shortAddr(walletAddr)}{walletNet ? ` · ${walletNet}` : ""}</span>
+                <button className="ghost sm-btn" onClick={disconnectFreighter}>Disconnect</button>
+              </>
+            ) : (
+              <button className="ghost sm-btn" onClick={connectFreighter}>Connect Freighter</button>
+            )}
+          </div>
+        </div>
       </header>
+      {walletErr && <p className="wallet-err mono">{walletErr}</p>}
 
       <div className="grid">
         {SCENARIOS.map((s) => (
@@ -152,7 +270,9 @@ export default function Home() {
             <h3>{s.title}</h3>
             <p>{s.text}</p>
             <span className="expect">→ {s.expect}</span>
-            <button disabled={!!busy} onClick={() => run(s)}>{busy === s.id ? "Running on-chain…" : "Run live"}</button>
+            <button disabled={!!busy} onClick={() => run(s)}>
+              {busy === s.id ? "Running on-chain…" : walletMode === "freighter" && walletAddr ? "Sign & run" : "Run live"}
+            </button>
           </div>
         ))}
       </div>
@@ -195,7 +315,7 @@ export default function Home() {
               <div className="kv">
                 <div><span className="dim">Latency</span><b>{res.latencyMs} ms</b></div>
                 <div><span className="dim">Data quality</span><b>{res.ok ? "OK" : "BAD"}</b></div>
-                <div><span className="dim">Agent wallet Δ</span><b>{xlm(res.agentDeltaStroops)} XLM</b></div>
+                <div><span className="dim">Wallet Δ</span><b>{xlm(res.agentDeltaStroops)} XLM</b></div>
                 <div><span className="dim">{res.data.unit}</span><b>{res.data.median !== null ? res.data.median.toFixed(2) : (res.ok ? "VERIFIED" : "FAILED")}</b></div>
               </div>
               <div style={{ marginTop: 14 }}>
@@ -210,10 +330,12 @@ export default function Home() {
                   </div>
                 ))}
               </div>
-              <table style={{ marginTop: 14 }}>
-                <thead><tr><th>Source</th><th>Value</th></tr></thead>
-                <tbody>{res.data.readings.map((r) => (<tr key={r.source}><td>{r.source}</td><td className="mono">{r.value === null ? <span className="dim">{r.error}</span> : r.value}</td></tr>))}</tbody>
-              </table>
+              <div className="table-wrap" style={{ marginTop: 14 }}>
+                <table>
+                  <thead><tr><th>Source</th><th>Value</th></tr></thead>
+                  <tbody>{res.data.readings.map((r) => (<tr key={r.source}><td>{r.source}</td><td className="mono">{r.value === null ? <span className="dim">{r.error}</span> : r.value}</td></tr>))}</tbody>
+                </table>
+              </div>
               {res.customPreview && <pre className="json mono" style={{ marginTop: 12 }}>{res.customPreview}</pre>}
               {res.rejected && res.fault === "forge" && (
                 <p>
@@ -291,6 +413,47 @@ export default function Home() {
       </div>
 
       <div className="panel">
+        <div className="panel-head">
+          <h2>On-chain audit trail (latest 10 escrows)</h2>
+          <button className="ghost sm-btn" disabled={!!busy} onClick={refresh}>Refresh</button>
+        </div>
+        {escrows.length === 0 ? (
+          <span className="dim">No escrows loaded yet.</span>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Provider</th>
+                  <th>Payer</th>
+                  <th>Mode</th>
+                  <th>Amount</th>
+                  <th>Slashed</th>
+                  <th>State</th>
+                  <th>Request Hash</th>
+                </tr>
+              </thead>
+              <tbody>
+                {escrows.map((e) => (
+                  <tr key={e.id}>
+                    <td className="mono">#{e.id}</td>
+                    <td>{e.providerName}</td>
+                    <td className="mono dim">{shortAddr(e.payer)}</td>
+                    <td><span className={e.sponsored ? "tag-promo" : "dim"}>{e.sponsored ? "Free Trial" : "Paid"}</span></td>
+                    <td className="mono">{e.amountXlm.toFixed(2)} XLM</td>
+                    <td className="mono">{e.slashedXlm > 0 ? <span style={{ color: "var(--warn)" }}>{e.slashedXlm.toFixed(2)} XLM</span> : "—"}</td>
+                    <td><span className={"badge " + e.state}>{e.state}</span></td>
+                    <td className="mono dim">{e.requestHash ? `${e.requestHash.slice(0, 10)}…` : "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="panel">
         <h2>Live protocol state</h2>
         {!state ? <span className="dim">loading…</span> : state.error ? <span className="dim">{state.error}</span> : (
           <>
@@ -299,22 +462,24 @@ export default function Home() {
               <div><span className="dim">Agent balance</span><b>{state.agentBalanceXlm?.toFixed(2)} XLM</b></div>
               <div><span className="dim">PQ key</span><b className="mono" style={{ fontSize: 13 }}>{state.pqPublicKeyFingerprint?.slice(0, 16)}…</b></div>
             </div>
-            <table style={{ marginTop: 12 }}>
-              <thead><tr><th>Provider</th><th>Status</th><th>Served</th><th>Breached</th><th>Bond (XLM)</th><th>Promo Pool</th><th>SLA</th></tr></thead>
-              <tbody>
-                {Object.entries(state.providers || {}).map(([k, v]: any) => (
-                  <tr key={k}>
-                    <td>{k}</td>
-                    <td><span className={v.onchain?.paused ? "pill-bad" : "pill-ok"}>{v.onchain?.paused ? "PAUSED" : "ACTIVE"}</span></td>
-                    <td>{v.onchain?.served}</td>
-                    <td>{v.onchain?.breached}</td>
-                    <td className="mono">{(Number(v.onchain?.bond) / 1e7).toFixed(2)}</td>
-                    <td className="mono">{v.promo ? `${(Number(v.promo.pool) / 1e7).toFixed(2)} XLM` : "—"}</td>
-                    <td className="mono">{v.onchain?.max_latency_ms} ms</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="table-wrap" style={{ marginTop: 12 }}>
+              <table>
+                <thead><tr><th>Provider</th><th>Status</th><th>Served</th><th>Breached</th><th>Bond (XLM)</th><th>Promo Pool</th><th>SLA</th></tr></thead>
+                <tbody>
+                  {Object.entries(state.providers || {}).map(([k, v]: any) => (
+                    <tr key={k}>
+                      <td>{k}</td>
+                      <td><span className={v.onchain?.paused ? "pill-bad" : "pill-ok"}>{v.onchain?.paused ? "PAUSED" : "ACTIVE"}</span></td>
+                      <td>{v.onchain?.served}</td>
+                      <td>{v.onchain?.breached}</td>
+                      <td className="mono">{(Number(v.onchain?.bond) / 1e7).toFixed(2)}</td>
+                      <td className="mono">{v.promo ? `${(Number(v.promo.pool) / 1e7).toFixed(2)} XLM` : "—"}</td>
+                      <td className="mono">{v.onchain?.max_latency_ms} ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
             <p className="dim" style={{ fontSize: 13 }}>Contract: <a className="mono" href={state.explorer} target="_blank">{state.contract}</a></p>
           </>
         )}
