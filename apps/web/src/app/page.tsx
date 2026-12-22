@@ -41,6 +41,8 @@ export default function Home() {
   const [reclaim, setReclaim] = useState<string>("");
   const [customUrl, setCustomUrl] = useState<string>(CUSTOM_PRESETS[0].url);
   const [customFields, setCustomFields] = useState<string>(CUSTOM_PRESETS[0].fields);
+  const [budgetXlm, setBudgetXlm] = useState<string>("0.1");
+  const [ctrlMsg, setCtrlMsg] = useState<{ text: string; url?: string; bad?: boolean } | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -68,6 +70,57 @@ export default function Home() {
       });
       setRes(await r.json());
     } catch (e) { setRes({ error: String(e) } as RunResult); }
+    setBusy(null); refresh();
+  }
+
+  async function applyBudget(val: number) {
+    setBusy("budget"); setCtrlMsg(null);
+    try {
+      const r = await (await fetch("/api/controls", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "set_budget", perCallMaxXlm: val }),
+      })).json();
+      if (r.ok) {
+        setCtrlMsg({ text: val === 0 ? "Budget cap removed (unlimited)" : `SpendGuard set to ${val} XLM/call`, url: r.url });
+      } else {
+        setCtrlMsg({ text: r.error || "Failed", bad: true });
+      }
+    } catch (e) { setCtrlMsg({ text: String(e), bad: true }); }
+    setBusy(null); refresh();
+  }
+
+  async function togglePause(provider: "oracle" | "weather", paused: boolean) {
+    setBusy(`pause-${provider}`); setCtrlMsg(null);
+    try {
+      const r = await (await fetch("/api/controls", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "set_paused", provider, paused }),
+      })).json();
+      if (r.ok) {
+        setCtrlMsg({ text: `${provider} ${paused ? "PAUSED (kill-switch active)" : "RESUMED"}`, url: r.url });
+      } else {
+        setCtrlMsg({ text: r.error || "Failed", bad: true });
+      }
+    } catch (e) { setCtrlMsg({ text: String(e), bad: true }); }
+    setBusy(null); refresh();
+  }
+
+  async function runSponsored(provider: "oracle" | "weather") {
+    setBusy(`promo-${provider}`); setRes(null); setCtrlMsg(null);
+    try {
+      const r = await (await fetch("/api/controls", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "run_sponsored", provider }),
+      })).json();
+      if (r.error) {
+        setCtrlMsg({ text: `Sponsored call blocked on-chain: ${r.error}`, bad: true });
+      } else {
+        setRes(r);
+      }
+    } catch (e) { setCtrlMsg({ text: String(e), bad: true }); }
     setBusy(null); refresh();
   }
 
@@ -174,6 +227,70 @@ export default function Home() {
       )}
 
       <div className="panel">
+        <h2>On-chain security & sponsored free-trial controls</h2>
+        <div className="ctrl-grid">
+          <div className="ctrl-box">
+            <h3>Agent SpendGuard (set_budget)</h3>
+            <p className="dim" style={{ margin: 0, fontSize: "0.82rem" }}>
+              Set a per-call XLM ceiling on-chain. Set 0.1 XLM then run BTC Oracle (0.5 XLM) to watch Soroban block it with Error #9.
+            </p>
+            <div className="ctrl-row">
+              <input className="inp mono" style={{ width: 96 }} type="number" step="0.1" min="0" value={budgetXlm} onChange={(e) => setBudgetXlm(e.target.value)} />
+              <button disabled={!!busy} onClick={() => applyBudget(Number(budgetXlm))}>
+                {busy === "budget" ? "Saving…" : "Set XLM cap"}
+              </button>
+              <button className="ghost" disabled={!!busy} onClick={() => applyBudget(0)}>Unlimited (0)</button>
+            </div>
+          </div>
+
+          <div className="ctrl-box">
+            <h3>Admin Kill-Switch (set_paused)</h3>
+            <p className="dim" style={{ margin: 0, fontSize: "0.82rem" }}>
+              Instantly halt a misbehaving provider on-chain. Audit fix A-01 prevents paused providers from self-unpausing.
+            </p>
+            {(["oracle", "weather"] as const).map((k) => {
+              const paused = Boolean(state?.providers?.[k]?.onchain?.paused);
+              return (
+                <div className="ctrl-row" key={k} style={{ justifyContent: "space-between" }}>
+                  <span className="mono">{k}: <span className={paused ? "pill-bad" : "pill-ok"}>{paused ? "PAUSED" : "ACTIVE"}</span></span>
+                  <button className={paused ? "" : "warn"} disabled={!!busy} onClick={() => togglePause(k, !paused)}>
+                    {busy === `pause-${k}` ? "Updating…" : paused ? "Resume" : "Pause"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="ctrl-box">
+            <h3>Sponsored Free Trial (lock_sponsored)</h3>
+            <p className="dim" style={{ margin: 0, fontSize: "0.82rem" }}>
+              Hard-capped promo pool pays the call price (0 XLM from agent). Anti-Sybil: breaches replenish the pool, never the caller.
+            </p>
+            {(["oracle", "weather"] as const).map((k) => {
+              const pr = state?.providers?.[k]?.promo;
+              const used = state?.providers?.[k]?.promoUsed ?? 0;
+              const poolXlm = pr ? (Number(pr.pool) / 1e7).toFixed(2) : "0.00";
+              const lim = pr?.per_wallet ?? 0;
+              return (
+                <div className="ctrl-row" key={k} style={{ justifyContent: "space-between" }}>
+                  <span className="mono" style={{ fontSize: "0.8rem" }}>{k}: {poolXlm} XLM ({used}/{lim})</span>
+                  <button className="ghost" disabled={!!busy} onClick={() => runSponsored(k)}>
+                    {busy === `promo-${k}` ? "Running…" : "Try free"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        {ctrlMsg && (
+          <p className="mono" style={{ marginTop: 10, fontSize: "0.84rem", color: ctrlMsg.bad ? "var(--bad)" : "var(--accent)" }}>
+            {ctrlMsg.text}{" "}
+            {ctrlMsg.url && <a href={ctrlMsg.url} target="_blank">view TX ↗</a>}
+          </p>
+        )}
+      </div>
+
+      <div className="panel">
         <h2>Live protocol state</h2>
         {!state ? <span className="dim">loading…</span> : state.error ? <span className="dim">{state.error}</span> : (
           <>
@@ -183,10 +300,18 @@ export default function Home() {
               <div><span className="dim">PQ key</span><b className="mono" style={{ fontSize: 13 }}>{state.pqPublicKeyFingerprint?.slice(0, 16)}…</b></div>
             </div>
             <table style={{ marginTop: 12 }}>
-              <thead><tr><th>Provider</th><th>Served</th><th>Breached</th><th>Bond (XLM)</th><th>SLA</th></tr></thead>
+              <thead><tr><th>Provider</th><th>Status</th><th>Served</th><th>Breached</th><th>Bond (XLM)</th><th>Promo Pool</th><th>SLA</th></tr></thead>
               <tbody>
                 {Object.entries(state.providers || {}).map(([k, v]: any) => (
-                  <tr key={k}><td>{k}</td><td>{v.onchain?.served}</td><td>{v.onchain?.breached}</td><td className="mono">{(Number(v.onchain?.bond) / 1e7).toFixed(2)}</td><td className="mono">{v.onchain?.max_latency_ms} ms</td></tr>
+                  <tr key={k}>
+                    <td>{k}</td>
+                    <td><span className={v.onchain?.paused ? "pill-bad" : "pill-ok"}>{v.onchain?.paused ? "PAUSED" : "ACTIVE"}</span></td>
+                    <td>{v.onchain?.served}</td>
+                    <td>{v.onchain?.breached}</td>
+                    <td className="mono">{(Number(v.onchain?.bond) / 1e7).toFixed(2)}</td>
+                    <td className="mono">{v.promo ? `${(Number(v.promo.pool) / 1e7).toFixed(2)} XLM` : "—"}</td>
+                    <td className="mono">{v.onchain?.max_latency_ms} ms</td>
+                  </tr>
                 ))}
               </tbody>
             </table>

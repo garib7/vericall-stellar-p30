@@ -52,3 +52,10 @@ input.inp { background: #070a0f; color: var(--text); border: 1px solid var(--lin
 .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .presets button { padding: 5px 10px; font-size: 0.78rem; font-weight: 600; }
 pre.json { background: #070a0f; border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 12px; overflow: auto; max-height: 180px; color: #b7d7c9; }
+.ctrl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-top: 12px; }
+.ctrl-box { background: #0a0e13; border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+.ctrl-box h3 { margin: 0; font-size: 0.94rem; }
+.ctrl-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.pill-ok { color: var(--accent); font-weight: 700; font-size: 0.78rem; }
+.pill-bad { color: var(--bad); font-weight: 700; font-size: 0.78rem; }
+button.warn { background: var(--warn); color: #1b1102; }
