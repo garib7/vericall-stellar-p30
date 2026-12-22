@@ -1,0 +1,21 @@
+{
+  "name": "@orbit-escrow/sdk",
+  "version": "2.0.0",
+  "description": "Zero-dependency client SDK for Orbit Escrow (post-quantum SLA-bonded x402 escrow on Stellar Protocol 30).",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

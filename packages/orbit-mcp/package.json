@@ -1,0 +1,17 @@
+{
+  "name": "@orbit-escrow/mcp",
+  "version": "2.0.0",
+  "description": "Zero-dependency stdio MCP server exposing Orbit Escrow v2 (Stellar Protocol 30 / ML-DSA-44) tools to AI agents.",
+  "type": "module",
+  "bin": {
+    "orbit-mcp": "./index.mjs"
+  },
+  "scripts": {
+    "start": "node index.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
