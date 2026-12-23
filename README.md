@@ -10,7 +10,7 @@ Built for *Stellar Hacks: Full Orbit*. All code in this repository was written d
 - **HTTP 402 pay-per-call API:** `GET https://orbit-escrow-stellar.vercel.app/api/x402/oracle`
 - **Machine-readable x402 manifest:** https://orbit-escrow-stellar.vercel.app/.well-known/x402
 - **CAP-0087 `ML-DSA-44` benchmark:** [docs/CAP0087_BENCHMARK.md](docs/CAP0087_BENCHMARK.md)
-- **Demo video (v2 live Testnet run):** https://youtu.be/mVNTCTFqzJE
+- **Demo video (v3 live Testnet run, 1080p):** https://youtu.be/EY3VvwhhJIc
 - **Security audit & threat model:** [SECURITY.md](SECURITY.md)
 
 ## The problem
