@@ -1,11 +1,19 @@
 /** Live data providers. Every number comes from a real public API at call time. */
 
 const timeout = (ms: number) => AbortSignal.timeout(ms);
+const CACHE_TTL_MS = 5000;
+const cache = new Map<string, { at: number; body: ProviderBody }>();
 
 async function getJson(url: string, headers: Record<string, string> = {}) {
   const r = await fetch(url, { headers, signal: timeout(4500), cache: "no-store" });
   if (!r.ok) throw new Error(`${new URL(url).host} HTTP ${r.status}`);
   return r.json();
+}
+
+function asFiniteNumber(raw: unknown, label: string): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n)) throw new Error(`${label} returned non-finite value`);
+  return n;
 }
 
 const median = (a: number[]) => {
@@ -36,20 +44,30 @@ export interface ProviderBody {
 async function collect(jobs: [string, () => Promise<number>][]): Promise<Reading[]> {
   const res = await Promise.allSettled(jobs.map(([, f]) => f()));
   return res.map((r, i) =>
-    r.status === "fulfilled"
+    r.status === "fulfilled" && Number.isFinite(r.value)
       ? { source: jobs[i][0], value: r.value }
-      : { source: jobs[i][0], value: null, error: String(r.reason?.message ?? r.reason) }
+      : {
+          source: jobs[i][0],
+          value: null,
+          error:
+            r.status === "rejected"
+              ? String(r.reason?.message ?? r.reason)
+              : "non-finite reading",
+        }
   );
 }
 
-function finish(
+/** Exported for unit testing (verifies NaN / non-finite readings never bypass quorum/spread checks). */
+export function finish(
   provider: ProviderBody["provider"],
   unit: string,
   quorum: number,
   maxSpread: number,
   readings: Reading[]
 ): ProviderBody {
-  const vals = readings.filter((r) => r.value !== null).map((r) => r.value as number);
+  const vals = readings
+    .filter((r) => typeof r.value === "number" && Number.isFinite(r.value))
+    .map((r) => r.value as number);
   const ok = vals.length;
   const med = ok ? median(vals) : null;
   const spread = ok ? Math.max(...vals) - Math.min(...vals) : null;
@@ -58,9 +76,9 @@ function finish(
   if (ok < quorum) {
     quality_ok = false;
     note = `only ${ok}/${quorum} sources answered`;
-  } else if (spread! > maxSpread) {
+  } else if (spread === null || !Number.isFinite(spread) || spread > maxSpread) {
     quality_ok = false;
-    note = `sources disagree: spread ${spread!.toFixed(2)} > ${maxSpread}`;
+    note = `sources disagree: spread ${spread !== null ? spread.toFixed(2) : "invalid"} > ${maxSpread}`;
   }
   return {
     provider,
@@ -77,36 +95,60 @@ function finish(
 }
 
 export async function oracleProvider(): Promise<ProviderBody> {
+  const cached = cache.get("oracle");
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.body;
+
   const readings = await collect([
-    ["Bitstamp", async () => Number((await getJson("https://www.bitstamp.net/api/v2/ticker/btcusd/")).last)],
-    ["Coinbase", async () => Number((await getJson("https://api.coinbase.com/v2/prices/BTC-USD/spot")).data.amount)],
-    ["CoinGecko", async () => (await getJson("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd")).bitcoin.usd],
-    ["CoinPaprika", async () => (await getJson("https://api.coinpaprika.com/v1/tickers/btc-bitcoin")).quotes.USD.price],
-    ["MEXC", async () => Number((await getJson("https://api.mexc.com/api/v3/ticker/price?symbol=BTCUSDT")).price)],
+    ["Bitstamp", async () => asFiniteNumber((await getJson("https://www.bitstamp.net/api/v2/ticker/btcusd/")).last, "Bitstamp")],
+    ["Coinbase", async () => asFiniteNumber((await getJson("https://api.coinbase.com/v2/prices/BTC-USD/spot")).data?.amount, "Coinbase")],
+    ["CoinGecko", async () => asFiniteNumber((await getJson("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd")).bitcoin?.usd, "CoinGecko")],
+    ["CoinPaprika", async () => asFiniteNumber((await getJson("https://api.coinpaprika.com/v1/tickers/btc-bitcoin")).quotes?.USD?.price, "CoinPaprika")],
+    ["MEXC", async () => asFiniteNumber((await getJson("https://api.mexc.com/api/v3/ticker/price?symbol=BTCUSDT")).price, "MEXC")],
   ]);
-  return finish("oracle", "USD/BTC", 3, 150, readings);
+  const body = finish("oracle", "USD/BTC", 3, 150, readings);
+  if (body.quality_ok) cache.set("oracle", { at: Date.now(), body });
+  return body;
 }
 
 const IST = { lat: 41.0082, lon: 28.9784 };
 
+export function clampDrift(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  return Math.max(-50, Math.min(50, raw));
+}
+
 export async function weatherProvider(driftC = 0): Promise<ProviderBody> {
+  const safeDrift = clampDrift(driftC);
+  if (safeDrift === 0) {
+    const cached = cache.get("weather");
+    if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.body;
+  }
+
   const om = async (model: string) =>
-    (await getJson(`https://api.open-meteo.com/v1/${model}?latitude=${IST.lat}&longitude=${IST.lon}&current=temperature_2m`)).current
-      .temperature_2m as number;
+    asFiniteNumber(
+      (await getJson(`https://api.open-meteo.com/v1/${model}?latitude=${IST.lat}&longitude=${IST.lon}&current=temperature_2m`)).current
+        ?.temperature_2m,
+      model
+    );
   const readings = await collect([
     [
       "MET Norway",
       async () =>
-        (
-          await getJson(
-            `https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${IST.lat}&lon=${IST.lon}`,
-            { "User-Agent": "orbit-escrow-hackathon/0.1 github.com/garib7/vericall-stellar-p30" }
-          )
-        ).properties.timeseries[0].data.instant.details.air_temperature as number,
+        asFiniteNumber(
+          (
+            await getJson(
+              `https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${IST.lat}&lon=${IST.lon}`,
+              { "User-Agent": "orbit-escrow-hackathon/0.2 github.com/garib7/vericall-stellar-p30" }
+            )
+          ).properties?.timeseries?.[0]?.data?.instant?.details?.air_temperature,
+          "MET Norway"
+        ),
     ],
     ["DWD ICON", () => om("dwd-icon")],
     ["NOAA GFS", () => om("gfs")],
   ]);
-  if (driftC && readings[2].value !== null) readings[2].value += driftC; // simulated faulty sensor
-  return finish("weather", "°C Istanbul", 3, 3, readings);
+  if (safeDrift && readings[2].value !== null) readings[2].value += safeDrift;
+  const body = finish("weather", "°C Istanbul", 3, 3, readings);
+  if (safeDrift === 0 && body.quality_ok) cache.set("weather", { at: Date.now(), body });
+  return body;
 }

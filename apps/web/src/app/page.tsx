@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { DICT, LANGUAGES, type Lang } from "@/lib/i18n";
 
 type Step = { step: string; tx?: string; url?: string; detail?: string };
@@ -33,6 +33,32 @@ type EscrowEntry = {
   requestHash: string;
 };
 
+type ProviderInfo = {
+  address: string;
+  onchain?: {
+    price?: string;
+    max_latency_ms?: number;
+    bond?: string;
+    encumbered?: string;
+    paused?: boolean;
+    served?: number;
+    breached?: number;
+  };
+  promo?: { pool?: string; per_wallet?: number };
+  promoUsed?: number;
+};
+
+type ProtocolState = {
+  ledger?: number;
+  agentBalanceXlm?: number;
+  agentBudgetXlm?: number;
+  pqPublicKeyFingerprint?: string;
+  contract?: string;
+  explorer?: string;
+  providers?: Record<string, ProviderInfo>;
+  error?: string;
+};
+
 const CUSTOM_PRESETS = [
   { url: "https://open.er-api.com/v6/latest/USD", fields: "result, rates.TRY" },
   { url: "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd", fields: "bitcoin.usd" },
@@ -48,11 +74,12 @@ const SCENARIOS = [
   { id: "oracle-forge", provider: "oracle", fault: "forge", bad: true },
 ] as const;
 
-const SDK_SNIPPET = `import { OrbitClient } from "@orbit-escrow/sdk";
+const SDK_SNIPPET = `import { OrbitClient } from "./packages/orbit-sdk/index.mjs";
 const orbit = new OrbitClient();
-const btc = await orbit.runScenario("oracle", "none");`;
+const res = await orbit.fetchWith402("oracle");`;
 
 const MCP_SNIPPET = `node packages/orbit-mcp/index.mjs`;
+const CURL_402_SNIPPET = `curl -i https://orbit-escrow-stellar.vercel.app/api/x402/oracle`;
 
 const xlm = (s: string) => (Number(s) / 1e7).toFixed(4);
 const shortAddr = (a: string) => (a && a.length > 12 ? `${a.slice(0, 5)}…${a.slice(-4)}` : a);
@@ -60,14 +87,14 @@ const shortAddr = (a: string) => (a && a.length > 12 ? `${a.slice(0, 5)}…${a.s
 export default function Home() {
   const [lang, setLang] = useState<Lang>("en");
   const [busy, setBusy] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [res, setRes] = useState<RunResult | null>(null);
-  const [state, setState] = useState<any>(null);
+  const [state, setState] = useState<ProtocolState | null>(null);
   const [escrows, setEscrows] = useState<EscrowEntry[]>([]);
-  const [reclaim, setReclaim] = useState<string>("");
+  const [reclaimStatus, setReclaimStatus] = useState<{ text: string; url?: string; busy?: boolean; done?: boolean } | null>(null);
   const [customUrl, setCustomUrl] = useState<string>(CUSTOM_PRESETS[0].url);
   const [customFields, setCustomFields] = useState<string>(CUSTOM_PRESETS[0].fields);
-  const [budgetXlm, setBudgetXlm] = useState<string>("0.1");
-  const [ctrlMsg, setCtrlMsg] = useState<{ text: string; url?: string; bad?: boolean } | null>(null);
+  const [ctrlMsg, setCtrlMsg] = useState<{ text: string; links?: { label: string; url: string }[]; bad?: boolean } | null>(null);
   const [copiedId, setCopiedId] = useState<string>("");
 
   const [walletMode, setWalletMode] = useState<"demo" | "freighter">("demo");
@@ -75,7 +102,12 @@ export default function Home() {
   const [walletNet, setWalletNet] = useState<string>("");
   const [walletErr, setWalletErr] = useState<string>("");
 
+  const resultRef = useRef<HTMLDivElement | null>(null);
+  const reclaimGenRef = useRef<number>(0);
+
   const t = DICT[lang];
+  const isFreighter = walletMode === "freighter" && Boolean(walletAddr);
+  const wrongNet = Boolean(walletNet && walletNet.toUpperCase() !== "TESTNET");
 
   useEffect(() => {
     try {
@@ -84,6 +116,16 @@ export default function Home() {
     } catch {}
   }, []);
 
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
+  useEffect(() => {
+    if (res && resultRef.current) {
+      resultRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [res]);
+
   function changeLang(next: Lang) {
     setLang(next);
     try {
@@ -91,22 +133,30 @@ export default function Home() {
     } catch {}
   }
 
-  function copyText(id: string, text: string) {
-    navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedId(id);
-    setTimeout(() => setCopiedId((cur) => (cur === id ? "" : cur)), 1400);
+  async function copyText(id: string, text: string) {
+    try {
+      if (!navigator.clipboard) throw new Error("no clipboard");
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((cur) => (cur === id ? "" : cur)), 1400);
+    } catch {}
   }
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (payerOverride?: string) => {
+    setRefreshing(true);
     try {
+      const payer = payerOverride !== undefined ? payerOverride : isFreighter ? walletAddr : "";
+      const stateUrl = payer ? `/api/state?payer=${encodeURIComponent(payer)}` : "/api/state";
       const [sRes, eRes] = await Promise.all([
-        fetch("/api/state").then((r) => r.json()),
+        fetch(stateUrl).then((r) => r.json()),
         fetch("/api/escrows?limit=10").then((r) => r.json()),
       ]);
       setState(sRes);
       if (Array.isArray(eRes?.escrows)) setEscrows(eRes.escrows);
     } catch {}
-  }, []);
+    setRefreshing(false);
+  }, [isFreighter, walletAddr]);
+
   useEffect(() => { refresh(); }, [refresh]);
 
   async function connectFreighter() {
@@ -115,12 +165,12 @@ export default function Home() {
       const api = await import("@stellar/freighter-api");
       const conn = await api.isConnected();
       if (!conn.isConnected) {
-        setWalletErr("Freighter extension not detected. Install Freighter or keep Demo Agent mode.");
+        setWalletErr(t.freighterMissing);
         return;
       }
       const access = await api.requestAccess();
       if (access.error) {
-        setWalletErr(access.error.message || "Freighter access rejected.");
+        setWalletErr(access.error.message || t.freighterRejected);
         return;
       }
       const net = await api.getNetworkDetails();
@@ -128,8 +178,9 @@ export default function Home() {
       setWalletNet(net.network || "");
       setWalletMode("freighter");
       if (net.network && net.network.toUpperCase() !== "TESTNET") {
-        setWalletErr(`Freighter is on ${net.network}. Switch to TESTNET to sign Orbit Escrow transactions.`);
+        setWalletErr(t.freighterWrongNet);
       }
+      refresh(access.address);
     } catch (e) {
       setWalletErr((e as Error).message || String(e));
     }
@@ -140,13 +191,15 @@ export default function Home() {
     setWalletNet("");
     setWalletErr("");
     setWalletMode("demo");
+    refresh("");
   }
 
-  async function runViaFreighter(provider: "oracle" | "weather", fault: "none" | "slow" | "drift" | "forge", sponsored = false) {
+  async function runViaFreighter(provider: "oracle" | "weather", sponsored = false) {
+    if (wrongNet) throw new Error(t.freighterWrongNet);
     const prep = await fetch("/api/wallet/prepare-lock", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ payer: walletAddr, provider, fault, sponsored }),
+      body: JSON.stringify({ payer: walletAddr, provider, sponsored }),
     }).then((r) => r.json());
     if (prep.error) throw new Error(prep.error);
 
@@ -155,27 +208,24 @@ export default function Home() {
       networkPassphrase: prep.networkPassphrase,
       address: walletAddr,
     });
-    if (signed.error) throw new Error(signed.error.message || "Transaction signing canceled.");
+    if (signed.error) throw new Error(signed.error.message || t.freighterRejected);
 
     return await fetch("/api/wallet/complete", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         signedXdr: signed.signedTxXdr,
-        provider,
-        fault,
-        sponsored,
-        payer: walletAddr,
         requestHashHex: prep.requestHashHex,
       }),
     }).then((r) => r.json());
   }
 
   async function run(s: (typeof SCENARIOS)[number]) {
-    setBusy(s.id); setRes(null); setReclaim(""); setCtrlMsg(null);
+    reclaimGenRef.current += 1;
+    setBusy(s.id); setRes(null); setReclaimStatus(null); setCtrlMsg(null);
     try {
-      if (walletMode === "freighter" && walletAddr) {
-        setRes(await runViaFreighter(s.provider, s.fault, false));
+      if (isFreighter && s.fault === "none") {
+        setRes(await runViaFreighter(s.provider, false));
       } else {
         const r = await fetch("/api/run", {
           method: "POST",
@@ -189,7 +239,8 @@ export default function Home() {
   }
 
   async function runCustom() {
-    setBusy("custom"); setRes(null); setReclaim("");
+    reclaimGenRef.current += 1;
+    setBusy("custom"); setRes(null); setReclaimStatus(null); setCtrlMsg(null);
     try {
       const r = await fetch("/api/custom", {
         method: "POST",
@@ -201,53 +252,65 @@ export default function Home() {
     setBusy(null); refresh();
   }
 
-  async function applyBudget(val: number) {
+  async function testBudgetGuard() {
     setBusy("budget"); setCtrlMsg(null);
     try {
-      const r = await (await fetch("/api/controls", {
+      const r = await fetch("/api/controls", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "set_budget", perCallMaxXlm: val }),
-      })).json();
+        body: JSON.stringify({ action: "test_budget_guard", perCallMaxXlm: 0.1 }),
+      }).then((x) => x.json());
       if (r.ok) {
-        setCtrlMsg({ text: val === 0 ? "Budget cap removed (unlimited)" : `SpendGuard set to ${val} XLM/call`, url: r.url });
+        setCtrlMsg({
+          text: `${r.blockedError || "Blocked on-chain"} (auto-reset → 0 XLM)`,
+          links: [
+            { label: `set_budget (${t.viewTx})`, url: r.setUrl },
+            { label: `reset (${t.viewTx})`, url: r.resetUrl },
+          ],
+        });
       } else {
-        setCtrlMsg({ text: r.error || "Failed", bad: true });
+        setCtrlMsg({ text: r.error || t.errorTitle, bad: true });
       }
     } catch (e) { setCtrlMsg({ text: String(e), bad: true }); }
     setBusy(null); refresh();
   }
 
-  async function togglePause(provider: "oracle" | "weather", paused: boolean) {
+  async function testKillSwitch(provider: "oracle" | "weather") {
     setBusy(`pause-${provider}`); setCtrlMsg(null);
     try {
-      const r = await (await fetch("/api/controls", {
+      const r = await fetch("/api/controls", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "set_paused", provider, paused }),
-      })).json();
+        body: JSON.stringify({ action: "test_kill_switch", provider }),
+      }).then((x) => x.json());
       if (r.ok) {
-        setCtrlMsg({ text: `${provider} ${paused ? "PAUSED (kill-switch active)" : "RESUMED"}`, url: r.url });
+        setCtrlMsg({
+          text: `${provider}: ${r.blockedError || "Blocked on-chain"} (auto-resumed)`,
+          links: [
+            { label: `pause (${t.viewTx})`, url: r.pauseUrl },
+            { label: `resume (${t.viewTx})`, url: r.resumeUrl },
+          ],
+        });
       } else {
-        setCtrlMsg({ text: r.error || "Failed", bad: true });
+        setCtrlMsg({ text: r.error || t.errorTitle, bad: true });
       }
     } catch (e) { setCtrlMsg({ text: String(e), bad: true }); }
     setBusy(null); refresh();
   }
 
   async function runSponsored(provider: "oracle" | "weather") {
-    setBusy(`promo-${provider}`); setRes(null); setCtrlMsg(null);
+    reclaimGenRef.current += 1;
+    setBusy(`promo-${provider}`); setRes(null); setReclaimStatus(null); setCtrlMsg(null);
     try {
-      const r =
-        walletMode === "freighter" && walletAddr
-          ? await runViaFreighter(provider, "none", true)
-          : await (await fetch("/api/controls", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ action: "run_sponsored", provider }),
-            })).json();
+      const r = isFreighter
+        ? await runViaFreighter(provider, true)
+        : await fetch("/api/controls", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ action: "run_sponsored", provider }),
+          }).then((x) => x.json());
       if (r.error) {
-        setCtrlMsg({ text: `Sponsored call blocked on-chain: ${r.error}`, bad: true });
+        setCtrlMsg({ text: r.error, bad: true });
       } else {
         setRes(r);
       }
@@ -256,17 +319,35 @@ export default function Home() {
   }
 
   async function doReclaim() {
-    if (!res) return;
-    setReclaim("waiting for the escrow to expire (~25 s)…");
+    if (!res || reclaimStatus?.busy) return;
+    const gen = ++reclaimGenRef.current;
+    const id = res.escrowId;
+    setReclaimStatus({ text: t.reclaimWaiting, busy: true });
     for (let i = 0; i < 8; i++) {
-      await new Promise((r) => setTimeout(r, 6000));
-      const r = await (await fetch("/api/reclaim", { method: "POST", body: JSON.stringify({ id: res.escrowId }) })).json();
-      if (r.ok) { setReclaim(`Refunded ✔ ${r.url}`); refresh(); return; }
+      if (reclaimGenRef.current !== gen) return;
+      const r = await fetch("/api/reclaim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id }),
+      }).then((x) => x.json()).catch(() => ({ ok: false }));
+      if (reclaimGenRef.current !== gen) return;
+      if (r.ok) {
+        setReclaimStatus({ text: t.reclaimDone, url: r.url, busy: false, done: true });
+        setRes((cur) => (cur && cur.escrowId === id ? { ...cur, state: "Reclaimed", rejected: false } : cur));
+        refresh();
+        return;
+      }
+      await new Promise((x) => setTimeout(x, 6000));
     }
-    setReclaim("Could not reclaim yet — try again in a few seconds.");
+    if (reclaimGenRef.current === gen) {
+      setReclaimStatus({ text: t.reclaimRetry, busy: false });
+    }
   }
 
+  const anyPaused = Object.values(state?.providers || {}).some((p) => Boolean(p.onchain?.paused));
+  const activeBudget = Number(state?.agentBudgetXlm ?? 0);
   const badge = res ? (res.rejected ? "Rejected" : res.state) : "";
+
   return (
     <div className="wrap">
       <header className="top">
@@ -292,8 +373,8 @@ export default function Home() {
             {walletAddr ? (
               <>
                 <span className="mode-toggle">
-                  <button className={walletMode === "demo" ? "chip active" : "chip"} onClick={() => setWalletMode("demo")}>{t.demoAgent}</button>
-                  <button className={walletMode === "freighter" ? "chip active" : "chip"} onClick={() => setWalletMode("freighter")}>{t.freighter}</button>
+                  <button className={walletMode === "demo" ? "chip active" : "chip"} onClick={() => { setWalletMode("demo"); refresh(""); }}>{t.demoAgent}</button>
+                  <button className={walletMode === "freighter" ? "chip active" : "chip"} onClick={() => { setWalletMode("freighter"); refresh(walletAddr); }}>{t.freighter}</button>
                 </span>
                 <span className="pill mono wallet-pill">{shortAddr(walletAddr)}{walletNet ? ` · ${walletNet}` : ""}</span>
                 <button className="ghost sm-btn" onClick={disconnectFreighter}>{t.disconnect}</button>
@@ -304,12 +385,19 @@ export default function Home() {
           </div>
         </div>
       </header>
-      {walletErr && <p className="wallet-err mono">{walletErr}</p>}
+
+      {walletErr && <p className="wallet-err mono" role="status" aria-live="polite">{walletErr}</p>}
+      {(anyPaused || activeBudget > 0) && (
+        <div className="alert-banner mono" role="status" aria-live="polite">
+          {anyPaused && <div>{t.alertPaused}</div>}
+          {activeBudget > 0 && <div>{t.alertBudget} {activeBudget} XLM</div>}
+        </div>
+      )}
 
       <details className="explainer">
         <summary>
           <span>{t.explainerSummary}</span>
-          <span className="mono dim explainer-chev">+</span>
+          <span className="mono dim explainer-chev" aria-hidden="true">+</span>
         </summary>
         <div className="explainer-body">
           <p className="explainer-lead">{t.explainerLead}</p>
@@ -327,18 +415,80 @@ export default function Home() {
       <div className="grid">
         {SCENARIOS.map((s, idx) => {
           const copy = t.scenarios[idx];
+          const isBad = "bad" in s && Boolean(s.bad);
+          const signMode = isFreighter && s.fault === "none";
           return (
-            <div key={s.id} className={"card" + ("bad" in s && s.bad ? " bad" : "")}>
+            <div key={s.id} className={"card" + (isBad ? " bad" : "")}>
               <h3>{copy.title}</h3>
               <p>{copy.text}</p>
               <span className="expect">→ {copy.expect}</span>
-              <button disabled={!!busy} onClick={() => run(s)}>
-                {busy === s.id ? t.runningOnChain : walletMode === "freighter" && walletAddr ? t.signAndRun : t.runLive}
+              <button
+                className={isBad ? "bad-btn" : ""}
+                disabled={!!busy || (signMode && wrongNet)}
+                onClick={() => run(s)}
+              >
+                {busy === s.id ? t.runningOnChain : signMode ? t.signAndRun : isFreighter ? `${t.runLive} ${t.demoOnlyTag}` : t.runLive}
               </button>
             </div>
           );
         })}
       </div>
+
+      {res && (
+        <div className="panel result-panel" ref={resultRef} aria-live="polite">
+          <h2>
+            {res.error ? t.errorTitle : <>{t.escrowLabel} #{res.escrowId} <span className={"badge " + badge}>{t.stateLabels[badge] ?? badge}</span></>}
+          </h2>
+          {res.error && <p className="dim mono">{res.error}</p>}
+          {res.steps?.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              {res.steps.map((s, i) => (
+                <div className="step" key={i}>
+                  <span className={"dot" + (s.step.includes("REJECTED") ? " bad" : "")} />
+                  <div>
+                    <div>{s.step}</div>
+                    {s.detail && <div className="dim mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{s.detail}</div>}
+                    {s.url && <a className="mono" style={{ fontSize: 12 }} href={s.url} target="_blank" rel="noreferrer">{s.tx?.slice(0, 16)}… {t.viewExplorer}</a>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {!res.error && (
+            <>
+              <div className="kv" style={{ marginTop: 12 }}>
+                <div><span className="dim">{t.latency}</span><b>{res.latencyMs} ms</b></div>
+                <div><span className="dim">{t.dataQuality}</span><b>{res.ok ? t.qualityOk : t.qualityBad}</b></div>
+                <div><span className="dim">{t.walletDelta}</span><b>{xlm(res.agentDeltaStroops)} XLM</b></div>
+                <div><span className="dim">{res.data.unit}</span><b>{res.data.median !== null ? res.data.median.toFixed(2) : (res.ok ? t.verified : t.failed)}</b></div>
+              </div>
+              <div className="table-wrap" style={{ marginTop: 14 }}>
+                <table>
+                  <thead><tr><th>{t.source}</th><th>{t.value}</th></tr></thead>
+                  <tbody>{res.data.readings.map((r) => (<tr key={r.source}><td>{r.source}</td><td className="mono">{r.value === null ? <span className="dim">{r.error}</span> : r.value}</td></tr>))}</tbody>
+                </table>
+              </div>
+              {res.customPreview && <pre className="json mono" style={{ marginTop: 12 }}>{res.customPreview}</pre>}
+              {res.rejected && res.fault === "forge" && !reclaimStatus?.done && (
+                <p style={{ marginTop: 12 }}>
+                  <button className="ghost" disabled={Boolean(reclaimStatus?.busy)} onClick={doReclaim}>{t.reclaimBtn}</button>{" "}
+                  {reclaimStatus && (
+                    <span className="dim mono" role="status" aria-live="polite">
+                      {reclaimStatus.text}{" "}
+                      {reclaimStatus.url && <a href={reclaimStatus.url} target="_blank" rel="noreferrer">{t.viewExplorer}</a>}
+                    </span>
+                  )}
+                </p>
+              )}
+              {reclaimStatus?.done && reclaimStatus.url && (
+                <p className="mono" style={{ color: "var(--accent)", marginTop: 12 }} role="status" aria-live="polite">
+                  {reclaimStatus.text} · <a href={reclaimStatus.url} target="_blank" rel="noreferrer">{t.viewExplorer}</a>
+                </p>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       <div className="panel">
         <h2>{t.customHeading}</h2>
@@ -360,54 +510,10 @@ export default function Home() {
             <input className="inp mono" value={customFields} onChange={(e) => setCustomFields(e.target.value)} placeholder="result, rates.TRY" />
           </label>
           <button disabled={!!busy || !customUrl.trim()} onClick={runCustom}>
-            {busy === "custom" ? t.runningOnChain : t.customRunBtn}
+            {busy === "custom" ? t.runningOnChain : isFreighter ? `${t.customRunBtn} ${t.demoOnlyTag}` : t.customRunBtn}
           </button>
         </div>
       </div>
-
-      {res && (
-        <div className="panel">
-          <h2>
-            {res.error ? "Error" : <>Escrow #{res.escrowId} <span className={"badge " + badge}>{badge}</span></>}
-          </h2>
-          {res.error && <p className="dim mono">{res.error}</p>}
-          {!res.error && (
-            <>
-              <div className="kv">
-                <div><span className="dim">{t.latency}</span><b>{res.latencyMs} ms</b></div>
-                <div><span className="dim">{t.dataQuality}</span><b>{res.ok ? "OK" : "BAD"}</b></div>
-                <div><span className="dim">{t.walletDelta}</span><b>{xlm(res.agentDeltaStroops)} XLM</b></div>
-                <div><span className="dim">{res.data.unit}</span><b>{res.data.median !== null ? res.data.median.toFixed(2) : (res.ok ? "VERIFIED" : "FAILED")}</b></div>
-              </div>
-              <div style={{ marginTop: 14 }}>
-                {res.steps.map((s, i) => (
-                  <div className="step" key={i}>
-                    <span className={"dot" + (s.step.includes("REJECTED") ? " bad" : "")} />
-                    <div>
-                      <div>{s.step}</div>
-                      {s.detail && <div className="dim mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{s.detail}</div>}
-                      {s.url && <a className="mono" style={{ fontSize: 12 }} href={s.url} target="_blank" rel="noreferrer">{s.tx?.slice(0, 16)}… view on Stellar Expert ↗</a>}
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <div className="table-wrap" style={{ marginTop: 14 }}>
-                <table>
-                  <thead><tr><th>{t.source}</th><th>{t.value}</th></tr></thead>
-                  <tbody>{res.data.readings.map((r) => (<tr key={r.source}><td>{r.source}</td><td className="mono">{r.value === null ? <span className="dim">{r.error}</span> : r.value}</td></tr>))}</tbody>
-                </table>
-              </div>
-              {res.customPreview && <pre className="json mono" style={{ marginTop: 12 }}>{res.customPreview}</pre>}
-              {res.rejected && res.fault === "forge" && (
-                <p>
-                  <button className="ghost" onClick={doReclaim}>{t.reclaimBtn}</button>{" "}
-                  <span className="dim mono">{reclaim}</span>
-                </p>
-              )}
-            </>
-          )}
-        </div>
-      )}
 
       <div className="panel">
         <h2>{t.controlsHeading}</h2>
@@ -416,11 +522,9 @@ export default function Home() {
             <h3>{t.budgetTitle}</h3>
             <p className="dim" style={{ margin: 0, fontSize: "0.82rem" }}>{t.budgetDesc}</p>
             <div className="ctrl-row">
-              <input className="inp mono" style={{ width: 96 }} type="number" step="0.1" min="0" value={budgetXlm} onChange={(e) => setBudgetXlm(e.target.value)} />
-              <button disabled={!!busy} onClick={() => applyBudget(Number(budgetXlm))}>
-                {busy === "budget" ? t.budgetSaving : t.budgetSaveBtn}
+              <button disabled={!!busy} onClick={testBudgetGuard}>
+                {busy === "budget" ? t.budgetRunning : t.budgetTestBtn}
               </button>
-              <button className="ghost" disabled={!!busy} onClick={() => applyBudget(0)}>{t.budgetUnlimitedBtn}</button>
             </div>
           </div>
 
@@ -431,9 +535,9 @@ export default function Home() {
               const paused = Boolean(state?.providers?.[k]?.onchain?.paused);
               return (
                 <div className="ctrl-row" key={k} style={{ justifyContent: "space-between" }}>
-                  <span className="mono">{k}: <span className={paused ? "pill-bad" : "pill-ok"}>{paused ? "PAUSED" : "ACTIVE"}</span></span>
-                  <button className={paused ? "" : "warn"} disabled={!!busy} onClick={() => togglePause(k, !paused)}>
-                    {busy === `pause-${k}` ? t.updatingBtn : paused ? t.resumeBtn : t.pauseBtn}
+                  <span className="mono">{k}: <span className={paused ? "pill-bad" : "pill-ok"}>{paused ? t.pausedLabel : t.activeLabel}</span></span>
+                  <button className="warn" disabled={!!busy} onClick={() => testKillSwitch(k)}>
+                    {busy === `pause-${k}` ? t.killRunning : t.killTestBtn}
                   </button>
                 </div>
               );
@@ -451,8 +555,8 @@ export default function Home() {
               return (
                 <div className="ctrl-row" key={k} style={{ justifyContent: "space-between" }}>
                   <span className="mono" style={{ fontSize: "0.8rem" }}>{k}: {poolXlm} XLM ({used}/{lim})</span>
-                  <button className="ghost" disabled={!!busy} onClick={() => runSponsored(k)}>
-                    {busy === `promo-${k}` ? t.runningOnChain : t.tryFreeBtn}
+                  <button className="ghost" disabled={!!busy || (isFreighter && wrongNet)} onClick={() => runSponsored(k)}>
+                    {busy === `promo-${k}` ? t.runningOnChain : isFreighter ? t.signFreeBtn : t.tryFreeBtn}
                   </button>
                 </div>
               );
@@ -460,9 +564,13 @@ export default function Home() {
           </div>
         </div>
         {ctrlMsg && (
-          <p className="mono" style={{ marginTop: 10, fontSize: "0.84rem", color: ctrlMsg.bad ? "var(--bad)" : "var(--accent)" }}>
+          <p className="mono" role="status" aria-live="polite" style={{ marginTop: 10, fontSize: "0.84rem", color: ctrlMsg.bad ? "var(--bad)" : "var(--accent)" }}>
             {ctrlMsg.text}{" "}
-            {ctrlMsg.url && <a href={ctrlMsg.url} target="_blank" rel="noreferrer">view TX ↗</a>}
+            {ctrlMsg.links?.map((lk) => (
+              <span key={lk.url} style={{ marginLeft: 8 }}>
+                <a href={lk.url} target="_blank" rel="noreferrer">{lk.label}</a>
+              </span>
+            ))}
           </p>
         )}
       </div>
@@ -470,7 +578,9 @@ export default function Home() {
       <div className="panel">
         <div className="panel-head">
           <h2>{t.auditHeading}</h2>
-          <button className="ghost sm-btn" disabled={!!busy} onClick={refresh}>{t.refreshBtn}</button>
+          <button className="ghost sm-btn" disabled={!!busy || refreshing} onClick={() => refresh()}>
+            {refreshing ? t.refreshingBtn : t.refreshBtn}
+          </button>
         </div>
         {escrows.length === 0 ? (
           <span className="dim">{t.noEscrows}</span>
@@ -494,11 +604,15 @@ export default function Home() {
                   <tr key={e.id}>
                     <td className="mono">#{e.id}</td>
                     <td>{e.providerName}</td>
-                    <td className="mono dim">{shortAddr(e.payer)}</td>
+                    <td className="mono">
+                      <a href={`https://stellar.expert/explorer/testnet/account/${e.payer}`} target="_blank" rel="noreferrer" className="dim-link">
+                        {shortAddr(e.payer)}
+                      </a>
+                    </td>
                     <td><span className={e.sponsored ? "tag-promo" : "dim"}>{e.sponsored ? t.freeTrialMode : t.paidMode}</span></td>
                     <td className="mono">{e.amountXlm.toFixed(2)} XLM</td>
                     <td className="mono">{e.slashedXlm > 0 ? <span style={{ color: "var(--warn)" }}>{e.slashedXlm.toFixed(2)} XLM</span> : "—"}</td>
-                    <td><span className={"badge " + e.state}>{e.state}</span></td>
+                    <td><span className={"badge " + e.state}>{t.stateLabels[e.state] ?? e.state}</span></td>
                     <td className="mono dim">{e.requestHash ? `${e.requestHash.slice(0, 10)}…` : "—"}</td>
                   </tr>
                 ))}
@@ -510,32 +624,52 @@ export default function Home() {
 
       <div className="panel">
         <h2>{t.stateHeading}</h2>
-        {!state ? <span className="dim">loading…</span> : state.error ? <span className="dim">{state.error}</span> : (
+        {!state ? <span className="dim">{t.loading}</span> : state.error ? <span className="dim">{state.error}</span> : (
           <>
             <div className="kv">
               <div><span className="dim">{t.ledger}</span><b className="mono">{state.ledger}</b></div>
               <div><span className="dim">{t.agentBalance}</span><b>{state.agentBalanceXlm?.toFixed(2)} XLM</b></div>
+              <div><span className="dim">{t.agentBudget}</span><b>{activeBudget > 0 ? `${activeBudget} XLM` : t.unlimited}</b></div>
               <div><span className="dim">{t.pqKey}</span><b className="mono" style={{ fontSize: 13 }}>{state.pqPublicKeyFingerprint?.slice(0, 16)}…</b></div>
             </div>
             <div className="table-wrap" style={{ marginTop: 12 }}>
               <table>
-                <thead><tr><th>{t.thProvider}</th><th>{t.thStatus}</th><th>{t.thServed}</th><th>{t.thBreached}</th><th>{t.thBond}</th><th>{t.thPromoPool}</th><th>{t.thSla}</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th>{t.thProvider}</th>
+                    <th>{t.thStatus}</th>
+                    <th>{t.thServed}</th>
+                    <th>{t.thBreached}</th>
+                    <th>{t.thBond}</th>
+                    <th>{t.thEncumbered}</th>
+                    <th>{t.thPromoPool}</th>
+                    <th>{t.thSla}</th>
+                  </tr>
+                </thead>
                 <tbody>
-                  {Object.entries(state.providers || {}).map(([k, v]: any) => (
+                  {Object.entries(state.providers || {}).map(([k, v]) => (
                     <tr key={k}>
                       <td>{k}</td>
-                      <td><span className={v.onchain?.paused ? "pill-bad" : "pill-ok"}>{v.onchain?.paused ? "PAUSED" : "ACTIVE"}</span></td>
+                      <td><span className={v.onchain?.paused ? "pill-bad" : "pill-ok"}>{v.onchain?.paused ? t.pausedLabel : t.activeLabel}</span></td>
                       <td>{v.onchain?.served}</td>
                       <td>{v.onchain?.breached}</td>
-                      <td className="mono">{(Number(v.onchain?.bond) / 1e7).toFixed(2)}</td>
-                      <td className="mono">{v.promo ? `${(Number(v.promo.pool) / 1e7).toFixed(2)} XLM` : "—"}</td>
+                      <td className="mono">{(Number(v.onchain?.bond ?? 0) / 1e7).toFixed(2)}</td>
+                      <td className="mono dim">{(Number(v.onchain?.encumbered ?? 0) / 1e7).toFixed(2)}</td>
+                      <td className="mono">{v.promo ? `${(Number(v.promo.pool ?? 0) / 1e7).toFixed(2)} XLM` : "—"}</td>
                       <td className="mono">{v.onchain?.max_latency_ms} ms</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            <p className="dim" style={{ fontSize: 13 }}>{t.contractLabel}: <a className="mono" href={state.explorer} target="_blank" rel="noreferrer">{state.contract}</a></p>
+            <p className="dim contract-line" style={{ fontSize: 13 }}>
+              <span>{t.contractLabel}: <a className="mono" href={state.explorer} target="_blank" rel="noreferrer">{state.contract}</a></span>
+              {state.contract && (
+                <button className="ghost sm-btn" onClick={() => copyText("contract", state.contract!)}>
+                  {copiedId === "contract" ? t.copied : t.copy}
+                </button>
+              )}
+            </p>
           </>
         )}
       </div>
@@ -546,10 +680,18 @@ export default function Home() {
           <div className="eco-links">
             <a className="eco-link mono" href="/.well-known/x402" target="_blank" rel="noreferrer">{t.ecoManifest} ↗</a>
             <a className="eco-link mono" href="https://github.com/garib7/vericall-stellar-p30/blob/main/SECURITY.md" target="_blank" rel="noreferrer">{t.ecoAudit} ↗</a>
+            <a className="eco-link mono" href="https://github.com/garib7/vericall-stellar-p30/blob/main/docs/CAP0087_BENCHMARK.md" target="_blank" rel="noreferrer">{t.ecoBench} ↗</a>
           </div>
         </div>
         <p className="dim" style={{ margin: "0 0 12px", fontSize: "0.86rem" }}>{t.ecoDesc}</p>
         <div className="eco-grid">
+          <div className="eco-box">
+            <div className="eco-box-head">
+              <span className="mono">{t.ecoCurl}</span>
+              <button className="ghost sm-btn" onClick={() => copyText("curl", CURL_402_SNIPPET)}>{copiedId === "curl" ? t.copied : t.copy}</button>
+            </div>
+            <pre className="json mono">{CURL_402_SNIPPET}</pre>
+          </div>
           <div className="eco-box">
             <div className="eco-box-head">
               <span className="mono">{t.ecoSdk}</span>

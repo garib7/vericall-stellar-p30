@@ -3,19 +3,33 @@ import { Address, hash } from "@stellar/stellar-sdk";
 import { CONTRACT_ID, NETWORK_PASSPHRASE } from "./chain";
 
 export const PQ_CONTEXT = new TextEncoder().encode("orbit-v2");
+const HEX32_RE = /^[0-9a-fA-F]{64}$/;
 
 export const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
-export const unhex = (h: string) => new Uint8Array(Buffer.from(h, "hex"));
+export const isValidHex32 = (h: string) => HEX32_RE.test(String(h || ""));
+
+export const unhex = (h: string) => {
+  if (typeof h !== "string" || h.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(h)) {
+    throw new Error("Invalid hex string");
+  }
+  return new Uint8Array(Buffer.from(h, "hex"));
+};
+
+export const unhex32 = (h: string): Uint8Array => {
+  if (!isValidHex32(h)) throw new Error("Expected 64-character hex string (32 bytes)");
+  return new Uint8Array(Buffer.from(h, "hex"));
+};
+
 export const sha256 = (data: string | Uint8Array) =>
   new Uint8Array(hash(typeof data === "string" ? Buffer.from(data) : Buffer.from(data)));
 
 export function pqKeypair() {
   const seed = process.env.ORBIT_PQ_SEED_HEX;
-  if (!seed || seed.length !== 64) throw new Error("ORBIT_PQ_SEED_HEX missing (64 hex chars)");
-  return ml_dsa44.keygen(unhex(seed));
+  if (!seed || !isValidHex32(seed)) throw new Error("ORBIT_PQ_SEED_HEX missing or invalid (64 hex chars)");
+  return ml_dsa44.keygen(unhex32(seed));
 }
 
-/** Byte-exact mirror of `attestation()` in contracts/orbit-escrow/src/lib.rs (v2: binds contract address). */
+/** Byte-exact mirror of `attestation()` in contracts/orbit-escrow/src/lib.rs (v2/v2.1: binds contract address). */
 export function attestationMessage(p: {
   id: bigint;
   requestHash: Uint8Array;
@@ -24,6 +38,12 @@ export function attestationMessage(p: {
   ok: boolean;
   contractId?: string;
 }): Uint8Array {
+  if (p.requestHash.length !== 32) {
+    throw new Error(`requestHash must be 32 bytes (got ${p.requestHash.length})`);
+  }
+  if (p.responseHash.length !== 32) {
+    throw new Error(`responseHash must be 32 bytes (got ${p.responseHash.length})`);
+  }
   const cid = p.contractId || CONTRACT_ID;
   const addrXdr = new Uint8Array(new Address(cid).toScVal().toXDR());
   const out = new Uint8Array(6 + 32 + addrXdr.length + 8 + 32 + 32 + 4 + 1);

@@ -34,12 +34,24 @@ export interface TxResult {
   ledger?: number;
 }
 
-/** Build -> simulate -> sign -> submit -> wait. Throws with the simulator/host error text on rejection. */
-export async function invoke(
+/** Per-signer sequential queue prevents concurrent `tx_bad_seq` collisions on shared server wallets. */
+const signerQueues = new Map<string, Promise<unknown>>();
+
+function enqueueBySigner<T>(pubKey: string, task: () => Promise<T>): Promise<T> {
+  const prev = signerQueues.get(pubKey) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  signerQueues.set(pubKey, next);
+  next.finally(() => {
+    if (signerQueues.get(pubKey) === next) signerQueues.delete(pubKey);
+  }).catch(() => {});
+  return next;
+}
+
+async function invokeOnce(
   signer: Keypair,
   method: string,
   args: xdr.ScVal[],
-  contractId = CONTRACT_ID
+  contractId: string
 ): Promise<TxResult> {
   const s = server();
   const account = await s.getAccount(signer.publicKey());
@@ -66,11 +78,31 @@ export async function invoke(
   throw new Error(`timeout waiting for ${sent.hash}`);
 }
 
+/** Build -> simulate -> sign -> submit -> wait, serialized per signer with automatic 1x tx_bad_seq retry. */
+export async function invoke(
+  signer: Keypair,
+  method: string,
+  args: xdr.ScVal[],
+  contractId = CONTRACT_ID
+): Promise<TxResult> {
+  return enqueueBySigner(signer.publicKey(), async () => {
+    try {
+      return await invokeOnce(signer, method, args, contractId);
+    } catch (e) {
+      const msg = (e as Error).message || "";
+      if (msg.includes("txBadSeq") || msg.includes("tx_bad_seq")) {
+        await new Promise((r) => setTimeout(r, 800));
+        return await invokeOnce(signer, method, args, contractId);
+      }
+      throw e;
+    }
+  });
+}
+
 /** Read-only call through simulation. */
 export async function read(method: string, args: xdr.ScVal[], contractId = CONTRACT_ID): Promise<unknown> {
   const s = server();
   const kp = Keypair.random();
-  // simulation needs an existing account; use the agent key if configured
   const secret = process.env.ORBIT_AGENT_SECRET;
   const pub = secret ? Keypair.fromSecret(secret).publicKey() : kp.publicKey();
   const account = await s.getAccount(pub);
@@ -91,4 +123,16 @@ export async function ledgerNow(): Promise<number> {
 export async function xlmBalance(account: string): Promise<bigint> {
   const v = await read("balance", [sc.addr(account)], XLM_SAC);
   return BigInt(v as bigint);
+}
+
+/** Map Soroban contract error codes to clear human descriptions. */
+export function explainContractError(raw: string): string {
+  if (raw.includes("Error(Contract, #9)")) return "BudgetExceeded (#9): call price exceeds payer SpendGuard cap.";
+  if (raw.includes("Error(Contract, #10)")) return "Paused (#10): provider is halted by the admin kill-switch.";
+  if (raw.includes("Error(Contract, #11)")) return "BondTooLow (#11): provider unencumbered bond cannot cover 2x SLA slash.";
+  if (raw.includes("Error(Contract, #12)")) return "PriceSlippage (#12): provider price exceeds caller max_price guard.";
+  if (raw.includes("Error(Contract, #13)")) return "PromoExhausted (#13): sponsored free-trial pool is empty.";
+  if (raw.includes("Error(Contract, #14)")) return "PromoLimitReached (#14): this wallet has used its free-trial quota.";
+  if (raw.includes("Error(Crypto, InvalidInput)")) return "ML-DSA-44 verification failed on-chain (Error(Crypto, InvalidInput)).";
+  return raw;
 }

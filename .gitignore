@@ -5,13 +5,10 @@ node_modules/
 !.env.example
 .testnet_keys.json
 *.log
-
+*.tsbuildinfo
 deploy.log
-
-video/out/
-video/out_v2/
-video/build.log
-
+video/
 UPGRADE_PLAN.md
-
 MASTER_AKIS_PLANI.md
+HARDENING_AND_TOP5_PLAN.md
+BUILD_PLAN_IN_WINDOW.md

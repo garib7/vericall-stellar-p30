@@ -1,6 +1,7 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { Keypair } from "@stellar/stellar-sdk";
-import { invoke, ledgerNow, read, sc, xlmBalance, explorerTx } from "@/lib/chain";
+import { explainContractError, explorerTx, invoke, ledgerNow, read, sc, xlmBalance } from "@/lib/chain";
 import { attestationMessage, hex, sha256, signAttestation } from "@/lib/pq";
 import { oracleProvider, weatherProvider } from "@/lib/providers";
 
@@ -27,9 +28,10 @@ export async function POST(req: Request) {
 
   try {
     const before = await xlmBalance(agent.publicKey());
-    const requestHash = sha256(JSON.stringify({ name, fault, ts: Date.now(), n: Math.random() }));
+    const nonce = crypto.randomBytes(16).toString("hex");
+    const requestHash = sha256(JSON.stringify({ name, fault, ts: Date.now(), nonce }));
 
-    // 1. lock funds (with v2 max_price slippage guard)
+    // 1. lock funds (with v2.1 max_price slippage guard + bond encumbrance + SLA snapshot)
     const timeout = fault === "forge" ? 4 : 120;
     const maxPrice = name === "oracle" ? 5_000_000 : 3_500_000;
     const lock = await invoke(agent, "lock", [
@@ -58,7 +60,10 @@ export async function POST(req: Request) {
     const msg = attestationMessage({ id, requestHash, responseHash, latencyMs, ok });
     const sig = signAttestation(msg);
     if (fault === "forge") sig[14] ^= 1; // flip ONE bit
-    steps.push({ step: `ML-DSA-44 signature (${sig.length} B)${fault === "forge" ? " — 1 bit flipped" : ""}`, detail: hex(sig).slice(0, 48) + "…" });
+    steps.push({
+      step: `ML-DSA-44 signature (${sig.length} B)${fault === "forge" ? " — 1 bit flipped" : ""}`,
+      detail: hex(sig).slice(0, 48) + "…",
+    });
 
     // 4. settle on-chain
     let settleError: string | null = null;
@@ -76,7 +81,7 @@ export async function POST(req: Request) {
       state = ["Open", "Released", "Refunded", "Reclaimed"][Number(st.value)] ?? String(st.value);
       steps.push({ step: `Settled on-chain → ${state}`, tx: st.hash, url: explorerTx(st.hash) });
     } catch (e) {
-      settleError = (e as Error).message.slice(0, 400);
+      settleError = explainContractError((e as Error).message.slice(0, 400));
       steps.push({ step: "Contract REJECTED the settlement", detail: settleError });
     }
 
@@ -99,6 +104,6 @@ export async function POST(req: Request) {
       ledger: await ledgerNow(),
     });
   } catch (e) {
-    return NextResponse.json({ error: (e as Error).message, steps }, { status: 500 });
+    return NextResponse.json({ error: explainContractError((e as Error).message), steps }, { status: 500 });
   }
 }

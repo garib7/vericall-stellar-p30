@@ -1,23 +1,26 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { Contract, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
-import { CONTRACT_ID, NETWORK_PASSPHRASE, sc, server } from "@/lib/chain";
+import { CONTRACT_ID, NETWORK_PASSPHRASE, explainContractError, sc, server } from "@/lib/chain";
 import { hex, sha256 } from "@/lib/pq";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
-
-type Fault = "none" | "slow" | "drift" | "forge";
 
 const PROVIDERS = {
   oracle: process.env.NEXT_PUBLIC_ORACLE_PROVIDER || "",
   weather: process.env.NEXT_PUBLIC_WEATHER_PROVIDER || "",
 } as const;
 
+const MAX_PRICE = {
+  oracle: 5_000_000,
+  weather: 3_500_000,
+} as const;
+
 export async function POST(req: Request) {
   const body = await req.json().catch(() => ({}));
   const payer = typeof body.payer === "string" ? body.payer.trim() : "";
   const name = (body.provider === "weather" ? "weather" : "oracle") as keyof typeof PROVIDERS;
-  const fault: Fault = ["slow", "drift", "forge"].includes(body.fault) ? body.fault : "none";
   const sponsored = Boolean(body.sponsored);
   const providerAddr = PROVIDERS[name];
 
@@ -45,11 +48,10 @@ export async function POST(req: Request) {
       );
     }
 
-    const requestHash = sha256(
-      JSON.stringify({ wallet: payer, provider: name, fault, sponsored, ts: Date.now(), n: Math.random() })
-    );
-    const timeout = fault === "forge" ? 4 : 120;
-    const maxPrice = name === "oracle" ? 5_000_000 : 3_500_000;
+    const nonce = crypto.randomBytes(16).toString("hex");
+    // CRIT-02: non-custodial user-wallet flow ALWAYS verifies live data (no client-controlled fault injection)
+    const requestHash = sha256(JSON.stringify({ wallet: payer, provider: name, sponsored, ts: Date.now(), nonce }));
+    const maxPrice = MAX_PRICE[name];
 
     const op = sponsored
       ? new Contract(CONTRACT_ID).call(
@@ -57,14 +59,15 @@ export async function POST(req: Request) {
           sc.addr(payer),
           sc.addr(providerAddr),
           sc.bytes(requestHash),
-          sc.u32(120)
+          sc.u32(120),
+          sc.i128(maxPrice)
         )
       : new Contract(CONTRACT_ID).call(
           "lock",
           sc.addr(payer),
           sc.addr(providerAddr),
           sc.bytes(requestHash),
-          sc.u32(timeout),
+          sc.u32(120),
           sc.i128(maxPrice)
         );
 
@@ -80,7 +83,7 @@ export async function POST(req: Request) {
     try {
       prepared = await s.prepareTransaction(tx);
     } catch (e) {
-      const msg = (e as Error).message || String(e);
+      const msg = explainContractError((e as Error).message || String(e));
       return NextResponse.json({ error: msg.slice(0, 400) }, { status: 409 });
     }
 
@@ -89,7 +92,7 @@ export async function POST(req: Request) {
       networkPassphrase: NETWORK_PASSPHRASE,
       requestHashHex: hex(requestHash),
       provider: name,
-      fault,
+      fault: "none",
       sponsored,
     });
   } catch (e) {

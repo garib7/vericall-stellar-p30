@@ -1,38 +1,56 @@
 import { NextResponse } from "next/server";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { CONTRACT_ID, explorerContract, ledgerNow, read, sc, xlmBalance } from "@/lib/chain";
 import { hex, pqKeypair } from "@/lib/pq";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
+    const { searchParams } = new URL(req.url);
+    const payerParam = (searchParams.get("payer") || "").trim();
+    const validParamPayer = payerParam && StrKey.isValidEd25519PublicKey(payerParam) ? payerParam : "";
+
+    const [ledger, nextIdRaw] = await Promise.all([ledgerNow(), read("next_id", [])]);
     const out: Record<string, unknown> = {
       network: "stellar-testnet",
       protocol: 30,
+      version: "2.1.0",
       contract: CONTRACT_ID,
       explorer: explorerContract(CONTRACT_ID),
-      ledger: await ledgerNow(),
-      nextEscrowId: Number(await read("next_id", [])),
+      ledger,
+      nextEscrowId: Number(nextIdRaw ?? 1),
       pqPublicKeyFingerprint: hex(pqKeypair().publicKey).slice(0, 32),
     };
+
     const secret = process.env.ORBIT_AGENT_SECRET;
     let agentAddr = "";
     if (secret) {
       agentAddr = Keypair.fromSecret(secret).publicKey();
+      const [bal, budgetRaw] = await Promise.all([
+        xlmBalance(agentAddr),
+        read("budget", [sc.addr(agentAddr)]).catch(() => 0n),
+      ]);
       out.agent = agentAddr;
-      out.agentBalanceXlm = Number(await xlmBalance(agentAddr)) / 1e7;
+      out.agentBalanceXlm = Number(bal) / 1e7;
+      out.agentBudgetStroops = BigInt((budgetRaw as bigint | number | string) ?? 0).toString();
+      out.agentBudgetXlm = Number(out.agentBudgetStroops) / 1e7;
     }
+
+    const promoSubject = validParamPayer || agentAddr;
+    out.promoSubject = promoSubject;
+
     const providers: Record<string, unknown> = {};
     for (const [k, v] of [
       ["oracle", process.env.NEXT_PUBLIC_ORACLE_PROVIDER],
       ["weather", process.env.NEXT_PUBLIC_WEATHER_PROVIDER],
+      ["custom", process.env.NEXT_PUBLIC_CUSTOM_PROVIDER],
     ] as const) {
       if (v) {
         const [onchain, promo, promoUsed] = await Promise.all([
           read("provider", [sc.addr(v)]),
           read("promo", [sc.addr(v)]),
-          agentAddr ? read("promo_used", [sc.addr(agentAddr), sc.addr(v)]) : Promise.resolve(0),
+          promoSubject ? read("promo_used", [sc.addr(promoSubject), sc.addr(v)]) : Promise.resolve(0),
         ]);
         providers[k] = {
           address: v,
@@ -43,7 +61,7 @@ export async function GET() {
       }
     }
     out.providers = providers;
-    return NextResponse.json(out);
+    return NextResponse.json(out, { headers: { "Cache-Control": "no-store" } });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 });
   }

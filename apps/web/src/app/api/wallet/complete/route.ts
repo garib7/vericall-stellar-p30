@@ -1,48 +1,90 @@
 import { NextResponse } from "next/server";
-import { Keypair, StrKey, TransactionBuilder, scValToNative } from "@stellar/stellar-sdk";
-import { NETWORK_PASSPHRASE, explorerTx, invoke, ledgerNow, read, sc, server, xlmBalance } from "@/lib/chain";
-import { attestationMessage, hex, sha256, signAttestation, unhex } from "@/lib/pq";
+import { Address, Keypair, Transaction, TransactionBuilder, scValToNative } from "@stellar/stellar-sdk";
+import {
+  CONTRACT_ID,
+  NETWORK_PASSPHRASE,
+  explainContractError,
+  explorerTx,
+  invoke,
+  ledgerNow,
+  read,
+  sc,
+  server,
+  xlmBalance,
+} from "@/lib/chain";
+import { attestationMessage, hex, isValidHex32, sha256, signAttestation } from "@/lib/pq";
 import { oracleProvider, weatherProvider } from "@/lib/providers";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-type Fault = "none" | "slow" | "drift" | "forge";
-
-const PROVIDERS = {
-  oracle: process.env.NEXT_PUBLIC_ORACLE_PROVIDER || "",
-  weather: process.env.NEXT_PUBLIC_WEATHER_PROVIDER || "",
-} as const;
+const ORACLE_ADDR = process.env.NEXT_PUBLIC_ORACLE_PROVIDER || "";
+const WEATHER_ADDR = process.env.NEXT_PUBLIC_WEATHER_PROVIDER || "";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type OnchainEscrow = {
+  payer: string;
+  provider: string;
+  request_hash: Uint8Array | Buffer | number[];
+  sponsored?: boolean;
+};
+
+/** Strictly verify that a user-signed XDR calls `lock` or `lock_sponsored` on OUR exact contract. */
+function assertOrbitLockTx(signedXdr: string): Transaction {
+  const tx = TransactionBuilder.fromXDR(signedXdr, NETWORK_PASSPHRASE) as Transaction;
+  if (!tx.operations || tx.operations.length !== 1) {
+    throw new Error("Signed transaction must contain exactly 1 operation.");
+  }
+  const op = tx.operations[0] as {
+    type?: string;
+    func?: {
+      switch?: () => { name?: string };
+      invokeContract?: () => {
+        contractAddress: () => Parameters<typeof Address.fromScAddress>[0];
+        functionName: () => { toString: () => string };
+      };
+    };
+  };
+  if (op.type !== "invokeHostFunction" || !op.func || op.func.switch?.().name !== "hostFunctionTypeInvokeContract") {
+    throw new Error("Operation must be a Soroban invokeContract call.");
+  }
+  const invokeArgs = op.func.invokeContract!();
+  const targetContract = Address.fromScAddress(invokeArgs.contractAddress()).toString();
+  const fnName = invokeArgs.functionName().toString();
+  if (targetContract !== CONTRACT_ID) {
+    throw new Error(`Unexpected target contract (${targetContract}). Must target ${CONTRACT_ID}.`);
+  }
+  if (fnName !== "lock" && fnName !== "lock_sponsored") {
+    throw new Error(`Unexpected contract function '${fnName}'. Only lock / lock_sponsored allowed.`);
+  }
+  return tx;
+}
 
 export async function POST(req: Request) {
   const body = await req.json().catch(() => ({}));
   const signedXdr = typeof body.signedXdr === "string" ? body.signedXdr.trim() : "";
   const requestHashHex = typeof body.requestHashHex === "string" ? body.requestHashHex.trim() : "";
-  const name = (body.provider === "weather" ? "weather" : "oracle") as keyof typeof PROVIDERS;
-  const fault: Fault = ["slow", "drift", "forge"].includes(body.fault) ? body.fault : "none";
-  const sponsored = Boolean(body.sponsored);
-  const payer = typeof body.payer === "string" ? body.payer.trim() : "";
   const relayerSecret = process.env.ORBIT_AGENT_SECRET;
-  const provider = PROVIDERS[name];
 
-  if (!signedXdr || requestHashHex.length !== 64) {
-    return NextResponse.json({ error: "Missing signedXdr or valid requestHashHex." }, { status: 400 });
+  if (!signedXdr || !isValidHex32(requestHashHex)) {
+    return NextResponse.json({ error: "Missing signedXdr or valid 64-hex requestHashHex." }, { status: 400 });
   }
-  if (!relayerSecret || !provider) {
+  if (!relayerSecret || !CONTRACT_ID) {
     return NextResponse.json({ error: "Server relayer not configured." }, { status: 500 });
+  }
+
+  let tx: Transaction;
+  try {
+    tx = assertOrbitLockTx(signedXdr);
+  } catch (e) {
+    return NextResponse.json({ error: (e as Error).message }, { status: 400 });
   }
 
   const steps: { step: string; tx?: string; url?: string; detail?: string }[] = [];
 
   try {
-    const validPayer = StrKey.isValidEd25519PublicKey(payer);
-    const before = validPayer && !sponsored ? await xlmBalance(payer).catch(() => 0n) : 0n;
-
-    // 1. Submit user-signed lock/lock_sponsored TX
     const s = server();
-    const tx = TransactionBuilder.fromXDR(signedXdr, NETWORK_PASSPHRASE);
     const sent = await s.sendTransaction(tx);
     if (sent.status === "ERROR") {
       throw new Error(`send failed: ${JSON.stringify(sent.errorResult)}`);
@@ -64,6 +106,25 @@ export async function POST(req: Request) {
       throw new Error(`timeout waiting for ${sent.hash}`);
     }
 
+    // CRIT-02: Derive ALL attestation inputs directly from on-chain Escrow state (never trust client fields)
+    const escrow = (await read("escrow", [sc.u64(id)])) as OnchainEscrow | null;
+    if (!escrow) throw new Error(`Escrow #${id} not found on-chain after confirmation.`);
+
+    const onchainReqHash = new Uint8Array(Buffer.from(escrow.request_hash as Uint8Array));
+    const onchainProvider = escrow.provider;
+    const onchainPayer = escrow.payer;
+    const sponsored = Boolean(escrow.sponsored);
+
+    const providerName: "oracle" | "weather" | null =
+      onchainProvider === ORACLE_ADDR ? "oracle" : onchainProvider === WEATHER_ADDR ? "weather" : null;
+    if (!providerName) {
+      return NextResponse.json(
+        { error: `Unsupported provider ${onchainProvider} for automated verifier settlement.` },
+        { status: 400 }
+      );
+    }
+
+    const before = !sponsored ? await xlmBalance(onchainPayer).catch(() => 0n) : 0n;
     steps.push({
       step: sponsored
         ? `Escrow #${id} locked via Freighter (Sponsored Free-Trial)`
@@ -72,29 +133,23 @@ export async function POST(req: Request) {
       url: explorerTx(sent.hash),
     });
 
-    // 2. Call real provider & measure latency
+    // Always run real provider with NO client-controlled fault injection!
     const t0 = performance.now();
-    if (fault === "slow") await sleep(4300);
-    const data = name === "oracle" ? await oracleProvider() : await weatherProvider(fault === "drift" ? 18 : 0);
+    const data = providerName === "oracle" ? await oracleProvider() : await weatherProvider(0);
     const latencyMs = Math.round(performance.now() - t0);
     const ok = data.quality_ok;
     const responseHash = sha256(JSON.stringify(data));
     steps.push({
-      step: "Provider answered",
+      step: "Provider answered (live, verified)",
       detail: `${latencyMs} ms · ${data.sources_ok}/${data.readings.length} sources · ${data.quality_note}`,
     });
 
-    // 3. Sign ORBIT2 ML-DSA-44 attestation
-    const requestHash = unhex(requestHashHex);
-    const msg = attestationMessage({ id, requestHash, responseHash, latencyMs, ok });
+    // Sign ORBIT2 ML-DSA-44 attestation using on-chain requestHash
+    const msg = attestationMessage({ id, requestHash: onchainReqHash, responseHash, latencyMs, ok });
     const sig = signAttestation(msg);
-    if (fault === "forge") sig[14] ^= 1;
-    steps.push({
-      step: `ML-DSA-44 signature (${sig.length} B)${fault === "forge" ? " — 1 bit flipped" : ""}`,
-      detail: hex(sig).slice(0, 48) + "…",
-    });
+    steps.push({ step: `ML-DSA-44 signature (${sig.length} B)`, detail: hex(sig).slice(0, 48) + "…" });
 
-    // 4. Permissionless settle relayed by server gas payer (payout/refund+slash go straight to user wallet or promo pool)
+    // Permissionless settle relayed by server gas payer (payout/refund+slash go straight to user wallet or promo pool)
     const relayer = Keypair.fromSecret(relayerSecret);
     let settleError: string | null = null;
     let settleTx: string | null = null;
@@ -111,16 +166,16 @@ export async function POST(req: Request) {
       state = ["Open", "Released", "Refunded", "Reclaimed"][Number(st.value)] ?? String(st.value);
       steps.push({ step: `Settled on-chain → ${state}`, tx: st.hash, url: explorerTx(st.hash) });
     } catch (e) {
-      settleError = (e as Error).message.slice(0, 400);
+      settleError = explainContractError((e as Error).message.slice(0, 400));
       steps.push({ step: "Contract REJECTED the settlement", detail: settleError });
     }
 
-    const after = validPayer && !sponsored ? await xlmBalance(payer).catch(() => before) : 0n;
-    const prov = await read("provider", [sc.addr(provider)]);
+    const after = !sponsored ? await xlmBalance(onchainPayer).catch(() => before) : 0n;
+    const prov = await read("provider", [sc.addr(onchainProvider)]);
     return NextResponse.json({
       escrowId: id.toString(),
-      fault: sponsored ? "sponsored" : fault,
-      provider: name,
+      fault: sponsored ? "sponsored" : "none",
+      provider: providerName,
       ok,
       latencyMs,
       state,
@@ -134,6 +189,6 @@ export async function POST(req: Request) {
       ledger: await ledgerNow(),
     });
   } catch (e) {
-    return NextResponse.json({ error: (e as Error).message.slice(0, 400), steps }, { status: 500 });
+    return NextResponse.json({ error: explainContractError((e as Error).message.slice(0, 400)), steps }, { status: 500 });
   }
 }

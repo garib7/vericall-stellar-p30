@@ -7,6 +7,7 @@ type RawEscrow = {
   payer: string;
   provider: string;
   amount: bigint | number | string;
+  max_latency_ms?: number;
   request_hash: Uint8Array | Buffer | number[] | string;
   expires_ledger: number;
   state: unknown;
@@ -56,8 +57,15 @@ export async function GET(req: Request) {
 
     const oracleAddr = process.env.NEXT_PUBLIC_ORACLE_PROVIDER || "";
     const weatherAddr = process.env.NEXT_PUBLIC_WEATHER_PROVIDER || "";
+    const customAddr = process.env.NEXT_PUBLIC_CUSTOM_PROVIDER || "";
     const providerLabel = (addr: string) =>
-      addr === oracleAddr ? "oracle" : addr === weatherAddr ? "weather" : shortAddr(addr);
+      addr === oracleAddr
+        ? "oracle"
+        : addr === weatherAddr
+          ? "weather"
+          : addr === customAddr
+            ? "custom"
+            : shortAddr(addr);
 
     const rows = await Promise.all(
       ids.map(async (id) => {
@@ -74,6 +82,7 @@ export async function GET(req: Request) {
           amountXlm: Number(amountStroops) / 1e7,
           slashedStroops,
           slashedXlm: Number(slashedStroops) / 1e7,
+          maxLatencyMs: Number(raw.max_latency_ms ?? 0),
           state: stateName(raw.state),
           sponsored: Boolean(raw.sponsored),
           expiresLedger: Number(raw.expires_ledger ?? 0),

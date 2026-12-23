@@ -15,6 +15,7 @@ type OnchainProvider = {
   price: bigint | number | string;
   max_latency_ms: number;
   bond: bigint | number | string;
+  encumbered?: bigint | number | string;
   paused: boolean;
   served: number;
   breached: number;
@@ -33,10 +34,12 @@ export async function GET() {
   try {
     const [ledger, nextIdRaw] = await Promise.all([ledgerNow(), read("next_id", [])]);
     const providers: Record<string, unknown> = {};
+    const accepts: unknown[] = [];
 
     for (const [k, addr] of [
       ["oracle", process.env.NEXT_PUBLIC_ORACLE_PROVIDER],
       ["weather", process.env.NEXT_PUBLIC_WEATHER_PROVIDER],
+      ["custom", process.env.NEXT_PUBLIC_CUSTOM_PROVIDER],
     ] as const) {
       if (!addr) continue;
       const [onchainRaw, promoRaw] = await Promise.all([
@@ -46,25 +49,53 @@ export async function GET() {
       const p = onchainRaw as OnchainProvider | null;
       const pr = promoRaw as OnchainPromo | null;
       const priceStroops = p ? BigInt(p.price).toString() : "0";
+      const bondXlm = p ? Number(BigInt(p.bond)) / 1e7 : 0;
+      const encumberedXlm = p ? Number(BigInt(p.encumbered ?? 0)) / 1e7 : 0;
+      const promoPoolXlm = pr ? Number(BigInt(pr.pool)) / 1e7 : 0;
+
       providers[k] = {
         address: addr,
         priceStroops,
         priceXlm: Number(priceStroops) / 1e7,
         maxLatencyMs: p?.max_latency_ms ?? 0,
-        bondXlm: p ? Number(BigInt(p.bond)) / 1e7 : 0,
+        bondXlm,
+        encumberedXlm,
         paused: Boolean(p?.paused),
         served: Number(p?.served ?? 0),
         breached: Number(p?.breached ?? 0),
-        promoPoolXlm: pr ? Number(BigInt(pr.pool)) / 1e7 : 0,
+        promoPoolXlm,
         promoPerWallet: Number(pr?.per_wallet ?? 0),
       };
+
+      if (k === "oracle" || k === "weather") {
+        accepts.push({
+          scheme: "orbit-escrow-p30",
+          network: "stellar:testnet",
+          asset: XLM_SAC,
+          payTo: CONTRACT_ID,
+          maxAmountRequired: priceStroops,
+          resource: `/api/x402/${k}`,
+          maxTimeoutSeconds: 600,
+          extra: {
+            provider: k,
+            providerAddress: addr,
+            maxLatencyMs: p?.max_latency_ms ?? 0,
+            slashMultiplier: 2,
+            verifierScheme: "ML-DSA-44",
+            cap: "CAP-0087",
+            bondXlm,
+            encumberedXlm,
+            promoPoolXlm,
+          },
+        });
+      }
     }
 
     const manifest = {
       x402Version: 1,
       protocol: "orbit-escrow",
-      version: "2.0.0",
-      network: "stellar-testnet",
+      version: "2.1.0",
+      network: "stellar:testnet",
       networkPassphrase: NETWORK_PASSPHRASE,
       protocolVersion: 30,
       rpcUrl: RPC_URL,
@@ -73,7 +104,9 @@ export async function GET() {
         code: "XLM",
         sac: XLM_SAC,
         decimals: 7,
+        tokenAgnosticSac: true,
       },
+      accepts,
       verification: {
         scheme: "ML-DSA-44",
         cap: "CAP-0087",
@@ -85,16 +118,21 @@ export async function GET() {
         publicKeyFingerprint: hex(pqKeypair().publicKey).slice(0, 32),
       },
       security: {
+        atomicConstructor: true,
         slashMultiplier: 2,
-        minBondRule: "bond >= 2 * price",
-        slippageGuard: "max_price",
+        minBondRule: "bond - encumbered >= 2 * price",
+        slaSnapshot: "Escrow.max_latency_ms",
+        slippageGuard: "max_price (lock + lock_sponsored)",
         spendGuard: "set_budget",
         killSwitch: "set_paused",
         antiSybilPromo: true,
+        withdrawals: ["withdraw_bond", "withdraw_promo"],
         auditDoc: "https://github.com/garib7/vericall-stellar-p30/blob/main/SECURITY.md",
       },
       endpoints: {
         discovery: "/.well-known/x402",
+        x402Oracle: "/api/x402/oracle",
+        x402Weather: "/api/x402/weather",
         state: "/api/state",
         escrows: "/api/escrows",
         run: "/api/run",

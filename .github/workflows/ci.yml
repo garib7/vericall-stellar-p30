@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  contract:
+    name: Soroban Contract (26 tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: contracts/orbit-escrow
+      - name: Run cargo test
+        working-directory: contracts/orbit-escrow
+        run: cargo test
+
+  packages-and-web:
+    name: SDK, MCP, Web Security Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Test @orbit-escrow/sdk
+        working-directory: packages/orbit-sdk
+        run: npm test
+      - name: Test @orbit-escrow/mcp
+        working-directory: packages/orbit-mcp
+        run: npm test
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci
+      - name: Run web security unit tests
+        working-directory: apps/web
+        run: npm test
+      - name: Typecheck & build web app
+        working-directory: apps/web
+        run: npx tsc --noEmit && npm run build

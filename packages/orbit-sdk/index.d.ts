@@ -14,6 +14,7 @@ export interface X402ProviderEntry {
   priceXlm: number;
   maxLatencyMs: number;
   bondXlm: number;
+  encumberedXlm?: number;
   paused: boolean;
   served: number;
   breached: number;
@@ -30,7 +31,8 @@ export interface X402Manifest {
   protocolVersion: number;
   rpcUrl: string;
   contractId: string;
-  asset: { code: string; sac: string; decimals: number };
+  asset: { code: string; sac: string; decimals: number; tokenAgnosticSac?: boolean };
+  accepts: unknown[];
   verification: {
     scheme: string;
     cap: string;
@@ -41,15 +43,7 @@ export interface X402Manifest {
     publicKeyBytes: number;
     publicKeyFingerprint: string;
   };
-  security: {
-    slashMultiplier: number;
-    minBondRule: string;
-    slippageGuard: string;
-    spendGuard: string;
-    killSwitch: string;
-    antiSybilPromo: boolean;
-    auditDoc: string;
-  };
+  security: Record<string, unknown>;
   endpoints: Record<string, string>;
   providers: Record<string, X402ProviderEntry>;
   ledger: number;
@@ -86,6 +80,25 @@ export interface RunResult {
   error?: string;
 }
 
+export interface X402HandshakeResult {
+  challengeStatus: number;
+  challenge: unknown;
+  responseStatus: number;
+  data: RunResult["data"];
+  receipt: {
+    x402Version: number;
+    scheme: string;
+    verifierScheme: string;
+    escrowId: string;
+    state: string;
+    latencyMs: number;
+    lockTx: string;
+    settleTx: string;
+    explorerUrl: string;
+    sigPrefix: string;
+  };
+}
+
 export interface EscrowAuditEntry {
   id: string;
   payer: string;
@@ -95,6 +108,7 @@ export interface EscrowAuditEntry {
   amountXlm: number;
   slashedStroops: string;
   slashedXlm: number;
+  maxLatencyMs?: number;
   state: EscrowState;
   sponsored: boolean;
   expiresLedger: number;
@@ -111,8 +125,17 @@ export interface EscrowsResponse {
 export interface ControlResult {
   ok: boolean;
   action: string;
-  tx: string;
-  url: string;
+  tx?: string;
+  url?: string;
+  blockedError?: string;
+  setTx?: string;
+  setUrl?: string;
+  resetTx?: string;
+  resetUrl?: string;
+  pauseTx?: string;
+  pauseUrl?: string;
+  resumeTx?: string;
+  resumeUrl?: string;
   perCallMaxXlm?: number;
   stroops?: string;
   provider?: ProviderName;
@@ -134,13 +157,16 @@ export declare class OrbitClient {
   timeoutMs: number;
   constructor(options?: OrbitClientOptions);
   discover(): Promise<X402Manifest>;
-  getState(): Promise<Record<string, unknown>>;
+  getState(payer?: string): Promise<Record<string, unknown>>;
   getEscrows(limit?: number): Promise<EscrowsResponse>;
+  fetchWith402(provider?: ProviderName, paymentHeader?: string): Promise<X402HandshakeResult>;
   runScenario(provider: ProviderName, fault?: FaultMode): Promise<RunResult>;
   callCustomApi(url: string, requiredFields?: string[] | string): Promise<RunResult>;
   runSponsored(provider: ProviderName): Promise<RunResult>;
-  setBudget(perCallMaxXlm: number): Promise<ControlResult>;
-  setPaused(provider: ProviderName, paused: boolean): Promise<ControlResult>;
+  testBudgetGuard(perCallMaxXlm?: number): Promise<ControlResult>;
+  testKillSwitch(provider?: ProviderName): Promise<ControlResult>;
+  setBudget(perCallMaxXlm: number, adminToken?: string): Promise<ControlResult>;
+  setPaused(provider: ProviderName, paused: boolean, adminToken?: string): Promise<ControlResult>;
   reclaim(id: string | number | bigint): Promise<ReclaimResult>;
 }
 

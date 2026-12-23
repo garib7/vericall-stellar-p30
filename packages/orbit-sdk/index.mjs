@@ -1,5 +1,5 @@
 /**
- * Zero-dependency client SDK for Orbit Escrow v2 (Stellar Protocol 30 / ML-DSA-44).
+ * Zero-dependency client SDK for Orbit Escrow v2.1 (Stellar Protocol 30 / ML-DSA-44 / HTTP 402).
  */
 
 export const DEFAULT_BASE_URL = "https://orbit-escrow-stellar.vercel.app";
@@ -20,9 +20,9 @@ export class OrbitClient {
     this.timeoutMs = timeoutMs;
   }
 
-  async _request(path, { method = "GET", body } = {}) {
+  async _request(path, { method = "GET", body, headers: extraHeaders } = {}) {
     const url = `${this.baseUrl}${path}`;
-    const headers = { Accept: "application/json" };
+    const headers = { Accept: "application/json", ...extraHeaders };
     const init = { method, headers };
 
     if (body !== undefined) {
@@ -64,9 +64,10 @@ export class OrbitClient {
     return this._request("/.well-known/x402");
   }
 
-  /** Fetch live protocol, ledger, agent balance, and provider state. */
-  getState() {
-    return this._request("/api/state");
+  /** Fetch live protocol, ledger, agent balance, budget, and provider state. */
+  getState(payer = "") {
+    const q = payer ? `?payer=${encodeURIComponent(payer)}` : "";
+    return this._request(`/api/state${q}`);
   }
 
   /** Fetch recent on-chain escrow audit trail entries. */
@@ -74,6 +75,46 @@ export class OrbitClient {
     const n = Number(limit);
     const safeLimit = Number.isFinite(n) ? Math.max(1, Math.min(20, Math.trunc(n))) : 10;
     return this._request(`/api/escrows?limit=${safeLimit}`);
+  }
+
+  /**
+   * Perform a genuine HTTP 402 Payment Required handshake against `/api/x402/{provider}`.
+   * Step 1: sends unauthenticated GET -> expects HTTP 402 + PAYMENT-REQUIRED challenge.
+   * Step 2: retries with `X-PAYMENT: demo` -> settles on-chain with ML-DSA-44 and returns data + receipt.
+   */
+  async fetchWith402(provider = "oracle", paymentHeader = "demo") {
+    const path = `/api/x402/${provider}`;
+    const init1 = { method: "GET", headers: { Accept: "application/json" } };
+    const r1 = await this.fetchImpl(`${this.baseUrl}${path}`, init1);
+    let challenge = null;
+    try {
+      challenge = JSON.parse(await r1.text());
+    } catch {}
+
+    if (r1.status !== 402) {
+      throw new Error(`Expected HTTP 402 challenge from ${path}, got ${r1.status}`);
+    }
+
+    const r2 = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: "GET",
+      headers: { Accept: "application/json", "X-PAYMENT": paymentHeader },
+    });
+    const text2 = await r2.text();
+    const payload = text2 ? JSON.parse(text2) : null;
+    if (!r2.ok) {
+      const msg = payload?.error || `HTTP ${r2.status}`;
+      const err = new Error(`OrbitClient x402 settlement failed (${r2.status}): ${msg}`);
+      err.status = r2.status;
+      err.data = payload;
+      throw err;
+    }
+
+    return {
+      challengeStatus: r1.status,
+      challenge,
+      responseStatus: r2.status,
+      ...payload,
+    };
   }
 
   /** Execute a full on-chain lock -> provider -> ML-DSA-44 sign -> settle scenario. */
@@ -84,7 +125,7 @@ export class OrbitClient {
     });
   }
 
-  /** Call any public HTTPS JSON API through the SSRF-safe Orbit Escrow gateway. */
+  /** Call any public HTTPS JSON API through the SSRF-safe sandbox gateway. */
   callCustomApi(url, requiredFields = []) {
     const fields = Array.isArray(requiredFields)
       ? requiredFields
@@ -106,18 +147,36 @@ export class OrbitClient {
     });
   }
 
-  /** Set the payer's on-chain per-call SpendGuard cap in XLM (0 = unlimited). */
-  setBudget(perCallMaxXlm) {
+  /** Safe round-trip SpendGuard test: sets cap, proves Error #9 on-chain, auto-resets to 0. */
+  testBudgetGuard(perCallMaxXlm = 0.1) {
     return this._request("/api/controls", {
       method: "POST",
+      body: { action: "test_budget_guard", perCallMaxXlm },
+    });
+  }
+
+  /** Safe round-trip Kill-Switch test: pauses provider, proves Error #10, auto-resumes. */
+  testKillSwitch(provider = "weather") {
+    return this._request("/api/controls", {
+      method: "POST",
+      body: { action: "test_kill_switch", provider },
+    });
+  }
+
+  /** Admin-only persistent SpendGuard cap (requires ORBIT_ADMIN_API_TOKEN bearer header). */
+  setBudget(perCallMaxXlm, adminToken = "") {
+    return this._request("/api/controls", {
+      method: "POST",
+      headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined,
       body: { action: "set_budget", perCallMaxXlm },
     });
   }
 
-  /** Toggle the admin kill-switch for a provider on-chain. */
-  setPaused(provider, paused) {
+  /** Admin-only persistent Kill-Switch toggle (requires ORBIT_ADMIN_API_TOKEN bearer header). */
+  setPaused(provider, paused, adminToken = "") {
     return this._request("/api/controls", {
       method: "POST",
+      headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined,
       body: { action: "set_paused", provider, paused: Boolean(paused) },
     });
   }
