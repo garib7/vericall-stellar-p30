@@ -8,17 +8,24 @@ on:
 
 jobs:
   contract:
-    name: Soroban Contract (26 tests)
+    name: Soroban Contract (34 tests + WASM no_std)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: contracts/orbit-escrow
-      - name: Run cargo test
+      - name: Run cargo test (34 unit & adversarial tests)
         working-directory: contracts/orbit-escrow
         run: cargo test
+      - name: Verify #![no_std] WASM release build
+        working-directory: contracts/orbit-escrow
+        env:
+          STELLAR_CLI_VERSION: "30.0.1"
+        run: cargo build --target wasm32v1-none --release
 
   packages-and-web:
     name: SDK, MCP, Web Security Tests & Build
@@ -39,9 +46,9 @@ jobs:
       - name: Install web dependencies
         working-directory: apps/web
         run: npm ci
-      - name: Run web security unit tests
+      - name: Run real-module web security & XDR unit tests (8 tests)
         working-directory: apps/web
         run: npm test
-      - name: Typecheck & build web app
+      - name: Typegen, typecheck & build web app
         working-directory: apps/web
-        run: npx tsc --noEmit && npm run build
+        run: npx next typegen && npx tsc --noEmit && npm run build

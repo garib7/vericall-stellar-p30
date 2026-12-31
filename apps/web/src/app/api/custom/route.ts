@@ -2,20 +2,39 @@ import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { Keypair } from "@stellar/stellar-sdk";
 import { explainContractError, explorerTx, invoke, ledgerNow, read, sc, xlmBalance } from "@/lib/chain";
+import { checkRateLimit, requireJsonContentType } from "@/lib/http";
 import { attestationMessage, hex, sha256, signAttestation } from "@/lib/pq";
-import { DEFAULT_MAX_BYTES, assertSafeHttpsUrl, getDotField, readTextWithLimit } from "@/lib/ssrf";
+import { DEFAULT_MAX_BYTES, assertSafeHttpsUrl, getDotField, pinnedHttpsGet } from "@/lib/ssrf";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
+const FIELD_RE = /^[a-zA-Z0-9_.-]{1,128}$/;
+
 export async function POST(req: Request) {
+  const ctErr = requireJsonContentType(req);
+  if (ctErr) return ctErr;
+  const rlErr = checkRateLimit(req, "custom-api", 15, 60_000);
+  if (rlErr) return rlErr;
+
   const body = await req.json().catch(() => ({}));
   const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
-  const requiredFields: string[] = Array.isArray(body.requiredFields)
+  const rawFields: string[] = Array.isArray(body.requiredFields)
     ? body.requiredFields.map((x: unknown) => String(x).trim()).filter(Boolean).slice(0, 10)
     : typeof body.requiredFields === "string"
       ? body.requiredFields.split(",").map((x: string) => x.trim()).filter(Boolean).slice(0, 10)
       : [];
+
+  // Audit M-2 fix: bound field length, depth, and character set
+  for (const f of rawFields) {
+    if (!FIELD_RE.test(f) || f.split(".").length > 8) {
+      return NextResponse.json(
+        { error: `Invalid requiredField '${f.slice(0, 32)}': max 128 chars, max depth 8, [a-zA-Z0-9_.-].` },
+        { status: 400 }
+      );
+    }
+  }
+  const requiredFields = rawFields;
 
   let target: URL;
   try {
@@ -25,9 +44,9 @@ export async function POST(req: Request) {
   }
 
   const secret = process.env.ORBIT_AGENT_SECRET;
-  // CRIT-03: dedicated sandbox provider so custom API tests NEVER slash BTC Oracle's bond/reputation
   const provider = process.env.NEXT_PUBLIC_CUSTOM_PROVIDER || process.env.NEXT_PUBLIC_ORACLE_PROVIDER;
   const maxPrice = process.env.NEXT_PUBLIC_CUSTOM_PROVIDER ? 2_500_000 : 5_000_000;
+  const maxLatencyMs = process.env.NEXT_PUBLIC_CUSTOM_PROVIDER ? 5000 : 3500;
   if (!secret || !provider) return NextResponse.json({ error: "server not configured" }, { status: 500 });
   const agent = Keypair.fromSecret(secret);
   const steps: { step: string; tx?: string; url?: string; detail?: string }[] = [];
@@ -37,55 +56,62 @@ export async function POST(req: Request) {
     const nonce = crypto.randomBytes(16).toString("hex");
     const requestHash = sha256(JSON.stringify({ url: target.toString(), requiredFields, ts: Date.now(), nonce }));
 
-    // 1. Lock on-chain with v2.1 max_price slippage guard + bond encumbrance + SLA snapshot
+    // 1. Lock on-chain with v2.2 max_price + max_latency_ms slippage guards
     const lock = await invoke(agent, "lock", [
       sc.addr(agent.publicKey()),
       sc.addr(provider),
       sc.bytes(requestHash),
       sc.u32(120),
       sc.i128(maxPrice),
+      sc.u32(maxLatencyMs),
     ]);
     const id = BigInt(lock.value as bigint);
     steps.push({ step: `Escrow #${id} locked (Custom API sandbox)`, tx: lock.hash, url: explorerTx(lock.hash) });
 
-    // 2. Re-validate DNS right before fetching (reduces DNS-rebinding TOCTOU window after lock TX)
-    await assertSafeHttpsUrl(target.toString());
-
-    // 3. Call the custom HTTPS JSON endpoint (no redirects, 4.5s timeout, streamed 256 KB limit)
+    // 2. Re-validate DNS and connect directly to the validated IP (Audit H-1 fix: eliminates
+    //    DNS-rebinding TOCTOU AND stays inside try/catch so no open escrow is ever stranded).
     const t0 = performance.now();
     let ok = true;
     let note = "HTTP 200 · JSON object · all required fields present";
     let httpStatus = 0;
-    let parsed: Record<string, unknown> | null = null;
+    let rawPreview: string | null = null;
     const fieldResults: { field: string; found: boolean; preview?: string }[] = [];
 
     try {
-      const res = await fetch(target.toString(), {
-        headers: { Accept: "application/json", "User-Agent": "orbit-escrow-gateway/0.2.1" },
-        redirect: "error",
-        signal: AbortSignal.timeout(4500),
-        cache: "no-store",
+      const { resolvedIps } = await assertSafeHttpsUrl(target.toString());
+      const res = await pinnedHttpsGet(target, resolvedIps[0], {
+        timeoutMs: 4500,
+        maxBytes: DEFAULT_MAX_BYTES,
       });
       httpStatus = res.status;
-      if (!res.ok) {
+      if (res.status < 200 || res.status >= 300) {
         ok = false;
         note = `Upstream returned HTTP ${res.status}`;
+      } else if (res.contentType && !res.contentType.toLowerCase().includes("json")) {
+        ok = false;
+        note = `Upstream Content-Type is not JSON (${res.contentType.slice(0, 48)})`;
       } else {
-        const text = await readTextWithLimit(res, DEFAULT_MAX_BYTES);
-        const json = JSON.parse(text);
+        const json = JSON.parse(res.text);
         if (!json || typeof json !== "object" || Array.isArray(json)) {
           ok = false;
           note = "Response is not a top-level JSON object";
         } else {
-          parsed = json as Record<string, unknown>;
+          // Audit M-2 fix: slice raw response text directly instead of allocating multi-MB pretty-printed JSON
+          rawPreview = res.text.slice(0, 600);
+          const parsed = json as Record<string, unknown>;
           for (const f of requiredFields) {
             const val = getDotField(parsed, f);
             const found = val !== undefined && val !== null;
-            fieldResults.push({
-              field: f,
-              found,
-              preview: found ? String(typeof val === "object" ? JSON.stringify(val) : val).slice(0, 60) : undefined,
-            });
+            let preview: string | undefined;
+            if (found) {
+              preview =
+                typeof val === "object"
+                  ? Array.isArray(val)
+                    ? `[Array(${val.length})]`
+                    : `{Object(${Object.keys(val as Record<string, unknown>).length} keys)}`
+                  : String(val).slice(0, 60);
+            }
+            fieldResults.push({ field: f, found, preview });
             if (!found) ok = false;
           }
           if (!ok) {
@@ -104,12 +130,12 @@ export async function POST(req: Request) {
     const responseHash = sha256(JSON.stringify(responsePayload));
     steps.push({ step: "Custom API verified", detail: `${latencyMs} ms · ${note}` });
 
-    // 4. Sign ORBIT2 contract-bound ML-DSA-44 attestation
+    // 3. Sign ORBIT2 contract-bound ML-DSA-44 attestation
     const msg = attestationMessage({ id, requestHash, responseHash, latencyMs, ok });
     const sig = signAttestation(msg);
     steps.push({ step: `ML-DSA-44 signature (${sig.length} B)`, detail: hex(sig).slice(0, 48) + "…" });
 
-    // 5. Settle on-chain
+    // 4. Settle on-chain
     const st = await invoke(agent, "settle", [
       sc.u64(id),
       sc.bytes(responseHash),
@@ -142,7 +168,7 @@ export async function POST(req: Request) {
           ? fieldResults.map((f) => ({ source: f.field, value: null, error: f.found ? f.preview : "MISSING" }))
           : [{ source: target.host, value: null, error: note }],
       },
-      customPreview: parsed ? JSON.stringify(parsed, null, 2).slice(0, 600) : null,
+      customPreview: rawPreview,
       agentDeltaStroops: (after - before).toString(),
       providerStats: JSON.parse(JSON.stringify(prov, (_, x) => (typeof x === "bigint" ? x.toString() : x))),
       ledger: await ledgerNow(),

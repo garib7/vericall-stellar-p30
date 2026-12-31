@@ -1,8 +1,9 @@
 /**
- * Zero-dependency client SDK for Orbit Escrow v2.1 (Stellar Protocol 30 / ML-DSA-44 / HTTP 402).
+ * Zero-dependency client SDK for Orbit Escrow v2.2 (Stellar Protocol 30 / ML-DSA-44 / HTTP 402).
  */
 
 export const DEFAULT_BASE_URL = "https://orbit-escrow-stellar.vercel.app";
+const VALID_PROVIDERS = new Set(["oracle", "weather"]);
 
 export class OrbitClient {
   /**
@@ -20,6 +21,12 @@ export class OrbitClient {
     this.timeoutMs = timeoutMs;
   }
 
+  _signal() {
+    return this.timeoutMs > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(this.timeoutMs)
+      : undefined;
+  }
+
   async _request(path, { method = "GET", body, headers: extraHeaders } = {}) {
     const url = `${this.baseUrl}${path}`;
     const headers = { Accept: "application/json", ...extraHeaders };
@@ -30,9 +37,8 @@ export class OrbitClient {
       init.body = JSON.stringify(body);
     }
 
-    if (this.timeoutMs > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-      init.signal = AbortSignal.timeout(this.timeoutMs);
-    }
+    const sig = this._signal();
+    if (sig) init.signal = sig;
 
     const res = await this.fetchImpl(url, init);
     const text = await res.text();
@@ -83,8 +89,12 @@ export class OrbitClient {
    * Step 2: retries with `X-PAYMENT: demo` -> settles on-chain with ML-DSA-44 and returns data + receipt.
    */
   async fetchWith402(provider = "oracle", paymentHeader = "demo") {
-    const path = `/api/x402/${provider}`;
-    const init1 = { method: "GET", headers: { Accept: "application/json" } };
+    if (!VALID_PROVIDERS.has(provider)) {
+      throw new Error(`Invalid x402 provider '${provider}'. Must be 'oracle' or 'weather'.`);
+    }
+    const path = `/api/x402/${encodeURIComponent(provider)}`;
+    const sig1 = this._signal();
+    const init1 = { method: "GET", headers: { Accept: "application/json" }, ...(sig1 ? { signal: sig1 } : {}) };
     const r1 = await this.fetchImpl(`${this.baseUrl}${path}`, init1);
     let challenge = null;
     try {
@@ -95,12 +105,22 @@ export class OrbitClient {
       throw new Error(`Expected HTTP 402 challenge from ${path}, got ${r1.status}`);
     }
 
-    const r2 = await this.fetchImpl(`${this.baseUrl}${path}`, {
+    const sig2 = this._signal();
+    const init2 = {
       method: "GET",
-      headers: { Accept: "application/json", "X-PAYMENT": paymentHeader },
-    });
+      headers: { Accept: "application/json", "X-PAYMENT": String(paymentHeader) },
+      ...(sig2 ? { signal: sig2 } : {}),
+    };
+    const r2 = await this.fetchImpl(`${this.baseUrl}${path}`, init2);
     const text2 = await r2.text();
-    const payload = text2 ? JSON.parse(text2) : null;
+    let payload = null;
+    if (text2) {
+      try {
+        payload = JSON.parse(text2);
+      } catch {
+        payload = { raw: text2 };
+      }
+    }
     if (!r2.ok) {
       const msg = payload?.error || `HTTP ${r2.status}`;
       const err = new Error(`OrbitClient x402 settlement failed (${r2.status}): ${msg}`);

@@ -10,6 +10,7 @@ import {
   read,
   sc,
 } from "@/lib/chain";
+import { checkRateLimit } from "@/lib/http";
 import { attestationMessage, hex, sha256, signAttestation } from "@/lib/pq";
 import { oracleProvider, weatherProvider } from "@/lib/providers";
 
@@ -21,7 +22,7 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, X-PAYMENT, Payment-Signature",
-  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, X-PAYMENT-RESPONSE",
+  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, X-PAYMENT-RESPONSE, PAYMENT-RESPONSE",
 };
 
 type OnchainProvider = {
@@ -37,11 +38,6 @@ type OnchainPromo = {
   per_wallet: number;
 };
 
-const MAX_PRICE = {
-  oracle: 5_000_000,
-  weather: 3_500_000,
-} as const;
-
 const b64 = (obj: unknown) => Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
 
 export async function OPTIONS() {
@@ -51,7 +47,10 @@ export async function OPTIONS() {
 export async function GET(req: Request, { params }: { params: Promise<{ name: string }> }) {
   const { name } = await params;
   if (name !== "oracle" && name !== "weather") {
-    return NextResponse.json({ error: "Unknown x402 resource. Use /api/x402/oracle or /api/x402/weather." }, { status: 404, headers: CORS_HEADERS });
+    return NextResponse.json(
+      { error: "Unknown x402 resource. Use /api/x402/oracle or /api/x402/weather." },
+      { status: 404, headers: CORS_HEADERS }
+    );
   }
 
   const providerAddr =
@@ -60,14 +59,29 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
     return NextResponse.json({ error: "Server not configured" }, { status: 500, headers: CORS_HEADERS });
   }
 
-  const [pRaw, promoRaw] = await Promise.all([
-    read("provider", [sc.addr(providerAddr)]).catch(() => null),
-    read("promo", [sc.addr(providerAddr)]).catch(() => null),
-  ]);
-  const p = pRaw as OnchainProvider | null;
-  const pr = promoRaw as OnchainPromo | null;
-  const priceStroops = p ? BigInt(p.price).toString() : String(MAX_PRICE[name]);
+  let p: OnchainProvider | null = null;
+  let pr: OnchainPromo | null = null;
+  try {
+    const [pRaw, promoRaw] = await Promise.all([
+      read("provider", [sc.addr(providerAddr)]),
+      read("promo", [sc.addr(providerAddr)]),
+    ]);
+    p = pRaw as OnchainProvider | null;
+    pr = promoRaw as OnchainPromo | null;
+  } catch (e) {
+    return NextResponse.json(
+      { error: `Upstream Stellar RPC unavailable: ${(e as Error).message.slice(0, 180)}` },
+      { status: 503, headers: CORS_HEADERS }
+    );
+  }
 
+  if (!p) {
+    return NextResponse.json({ error: "Provider is not registered on-chain." }, { status: 503, headers: CORS_HEADERS });
+  }
+
+  const priceStroops = BigInt(p.price).toString();
+  const maxLatencyMs = Number(p.max_latency_ms);
+  const origin = new URL(req.url).origin;
   const paymentHeader = (req.headers.get("x-payment") || req.headers.get("payment-signature") || "").trim();
 
   // Genuine HTTP 402 Payment Required challenge when no X-PAYMENT header is supplied
@@ -92,20 +106,20 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
           extra: {
             provider: name,
             providerAddress: providerAddr,
-            maxLatencyMs: p?.max_latency_ms ?? (name === "oracle" ? 3500 : 5000),
+            maxLatencyMs,
             slashMultiplier: 2,
             verifierScheme: "ML-DSA-44",
             cap: "CAP-0087",
-            bondXlm: p ? Number(BigInt(p.bond)) / 1e7 : 0,
-            encumberedXlm: p ? Number(BigInt(p.encumbered ?? 0)) / 1e7 : 0,
+            bondXlm: Number(BigInt(p.bond)) / 1e7,
+            encumberedXlm: Number(BigInt(p.encumbered ?? 0)) / 1e7,
             promoPoolXlm: pr ? Number(BigInt(pr.pool)) / 1e7 : 0,
           },
         },
       ],
       howToPay: {
-        demoCurl: `curl -i -H "X-PAYMENT: demo" https://orbit-escrow-stellar.vercel.app/api/x402/${name}`,
+        demoCurl: `curl -i -H "X-PAYMENT: demo" ${origin}/api/x402/${name}`,
         discovery: "/.well-known/x402",
-        sdk: "new OrbitClient().fetchWith402('" + name + "')",
+        sdk: `new OrbitClient().fetchWith402('${name}')`,
       },
     };
 
@@ -119,6 +133,10 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
     });
   }
 
+  // Rate-limit state-changing x402 settlements
+  const rlErr = checkRateLimit(req, "x402", 15, 60_000);
+  if (rlErr) return rlErr;
+
   // Parse X-PAYMENT (supports "demo" or base64 JSON { mode: "demo" })
   let isDemo = paymentHeader.toLowerCase() === "demo";
   if (!isDemo) {
@@ -131,7 +149,8 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
   if (!isDemo) {
     return NextResponse.json(
       {
-        error: "Unsupported X-PAYMENT header. Pass 'X-PAYMENT: demo' to execute a live Testnet escrow call, or use Freighter via /api/wallet/prepare-lock.",
+        error:
+          "Unsupported X-PAYMENT header. Pass 'X-PAYMENT: demo' to execute a live Testnet escrow call, or use Freighter via /api/wallet/prepare-lock.",
       },
       { status: 400, headers: CORS_HEADERS }
     );
@@ -142,6 +161,8 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
     return NextResponse.json({ error: "Demo agent not configured" }, { status: 500, headers: CORS_HEADERS });
   }
 
+  let escrowIdStr: string | undefined;
+  let lockHash: string | undefined;
   try {
     const agent = Keypair.fromSecret(secret);
     const nonce = crypto.randomBytes(16).toString("hex");
@@ -152,9 +173,12 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
       sc.addr(providerAddr),
       sc.bytes(requestHash),
       sc.u32(120),
-      sc.i128(MAX_PRICE[name]),
+      sc.i128(BigInt(priceStroops)),
+      sc.u32(maxLatencyMs),
     ]);
     const id = BigInt(lock.value as bigint);
+    escrowIdStr = id.toString();
+    lockHash = lock.hash;
 
     const t0 = performance.now();
     const data = name === "oracle" ? await oracleProvider() : await weatherProvider(0);
@@ -187,6 +211,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
       sigPrefix: hex(sig).slice(0, 32),
     };
 
+    const encodedReceipt = b64(paymentReceipt);
     const status = state === "Released" ? 200 : 502;
     return NextResponse.json(
       { data, receipt: paymentReceipt },
@@ -194,13 +219,17 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
         status,
         headers: {
           ...CORS_HEADERS,
-          "X-PAYMENT-RESPONSE": b64(paymentReceipt),
+          "X-PAYMENT-RESPONSE": encodedReceipt,
+          "PAYMENT-RESPONSE": encodedReceipt,
         },
       }
     );
   } catch (e) {
     return NextResponse.json(
-      { error: explainContractError((e as Error).message.slice(0, 400)) },
+      {
+        error: explainContractError((e as Error).message.slice(0, 400)),
+        ...(escrowIdStr ? { escrowId: escrowIdStr, lockTx: lockHash } : {}),
+      },
       { status: 409, headers: CORS_HEADERS }
     );
   }

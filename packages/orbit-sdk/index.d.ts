@@ -137,6 +137,7 @@ export interface ControlResult {
   resumeTx?: string;
   resumeUrl?: string;
   perCallMaxXlm?: number;
+  capXlm?: number;
   stroops?: string;
   provider?: ProviderName;
   paused?: boolean;

@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { Contract, StrKey, TransactionBuilder } from "@stellar/stellar-sdk";
-import { CONTRACT_ID, NETWORK_PASSPHRASE, explainContractError, sc, server } from "@/lib/chain";
+import { CONTRACT_ID, NETWORK_PASSPHRASE, explainContractError, read, sc, server } from "@/lib/chain";
+import { checkRateLimit, requireJsonContentType } from "@/lib/http";
 import { hex, sha256 } from "@/lib/pq";
 
 export const dynamic = "force-dynamic";
@@ -12,15 +13,23 @@ const PROVIDERS = {
   weather: process.env.NEXT_PUBLIC_WEATHER_PROVIDER || "",
 } as const;
 
-const MAX_PRICE = {
-  oracle: 5_000_000,
-  weather: 3_500_000,
-} as const;
+type OnchainProvider = {
+  price: bigint | number | string;
+  max_latency_ms: number;
+};
 
 export async function POST(req: Request) {
+  const ctErr = requireJsonContentType(req);
+  if (ctErr) return ctErr;
+  const rlErr = checkRateLimit(req, "wallet-prepare", 30, 60_000);
+  if (rlErr) return rlErr;
+
   const body = await req.json().catch(() => ({}));
   const payer = typeof body.payer === "string" ? body.payer.trim() : "";
-  const name = (body.provider === "weather" ? "weather" : "oracle") as keyof typeof PROVIDERS;
+  if (body.provider !== "oracle" && body.provider !== "weather") {
+    return NextResponse.json({ error: "provider must be 'oracle' or 'weather'." }, { status: 400 });
+  }
+  const name = body.provider as keyof typeof PROVIDERS;
   const sponsored = Boolean(body.sponsored);
   const providerAddr = PROVIDERS[name];
 
@@ -48,10 +57,16 @@ export async function POST(req: Request) {
       );
     }
 
+    // Read live on-chain price & max_latency_ms so both max_price and max_latency_ms guards match reality
+    const onchainProv = (await read("provider", [sc.addr(providerAddr)])) as OnchainProvider | null;
+    if (!onchainProv) {
+      return NextResponse.json({ error: "Provider not registered on-chain." }, { status: 500 });
+    }
+    const maxPrice = BigInt(onchainProv.price);
+    const maxLatencyMs = Number(onchainProv.max_latency_ms);
+
     const nonce = crypto.randomBytes(16).toString("hex");
-    // CRIT-02: non-custodial user-wallet flow ALWAYS verifies live data (no client-controlled fault injection)
     const requestHash = sha256(JSON.stringify({ wallet: payer, provider: name, sponsored, ts: Date.now(), nonce }));
-    const maxPrice = MAX_PRICE[name];
 
     const op = sponsored
       ? new Contract(CONTRACT_ID).call(
@@ -60,7 +75,8 @@ export async function POST(req: Request) {
           sc.addr(providerAddr),
           sc.bytes(requestHash),
           sc.u32(120),
-          sc.i128(maxPrice)
+          sc.i128(maxPrice),
+          sc.u32(maxLatencyMs)
         )
       : new Contract(CONTRACT_ID).call(
           "lock",
@@ -68,7 +84,8 @@ export async function POST(req: Request) {
           sc.addr(providerAddr),
           sc.bytes(requestHash),
           sc.u32(120),
-          sc.i128(maxPrice)
+          sc.i128(maxPrice),
+          sc.u32(maxLatencyMs)
         );
 
     const tx = new TransactionBuilder(account, {

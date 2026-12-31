@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Measures real Stellar Protocol 30 CAP-0087 (ml_dsa_44_verify) Soroban resource metrics
- * via Soroban RPC + `stellar xdr decode` against the deployed v2.1 Testnet contract.
+ * via Soroban RPC + `stellar xdr decode` against the deployed v2.2 Testnet contract.
  * Writes `docs/CAP0087_BENCHMARK.md`.
  */
 import fs from "node:fs";
@@ -27,17 +27,24 @@ const {
 } = req("@stellar/stellar-sdk");
 const { ml_dsa44 } = req("@noble/post-quantum/ml-dsa.js");
 
+// Parse only the keys needed into a local config object (never pollute process.env for child processes)
+const cfg = {};
 for (const line of fs.readFileSync(path.join(webDir, ".env.local"), "utf8").split(/\r?\n/)) {
   const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
-  if (m && !process.env[m[1]]) process.env[m[1]] = m[2].trim();
+  if (m) cfg[m[1]] = m[2].trim();
 }
 
-const RPC = process.env.STELLAR_RPC_URL || "https://soroban-testnet.stellar.org";
+const RPC = process.env.STELLAR_RPC_URL || cfg.STELLAR_RPC_URL || "https://soroban-testnet.stellar.org";
 const PASS = Networks.TESTNET;
-const CONTRACT_ID = process.env.NEXT_PUBLIC_ORBIT_CONTRACT_ID;
-const ORACLE = process.env.NEXT_PUBLIC_ORACLE_PROVIDER;
-const AGENT = Keypair.fromSecret(process.env.ORBIT_AGENT_SECRET);
-const PQ_SEED = Buffer.from(process.env.ORBIT_PQ_SEED_HEX, "hex");
+const CONTRACT_ID = process.env.NEXT_PUBLIC_ORBIT_CONTRACT_ID || cfg.NEXT_PUBLIC_ORBIT_CONTRACT_ID;
+const ORACLE = process.env.NEXT_PUBLIC_ORACLE_PROVIDER || cfg.NEXT_PUBLIC_ORACLE_PROVIDER;
+const AGENT_SECRET = process.env.ORBIT_AGENT_SECRET || cfg.ORBIT_AGENT_SECRET;
+const PQ_SEED_HEX = process.env.ORBIT_PQ_SEED_HEX || cfg.ORBIT_PQ_SEED_HEX || "";
+if (!/^[0-9a-fA-F]{64}$/.test(PQ_SEED_HEX)) {
+  throw new Error("ORBIT_PQ_SEED_HEX must be a valid 64-character hex string");
+}
+const AGENT = Keypair.fromSecret(AGENT_SECRET);
+const PQ_SEED = Buffer.from(PQ_SEED_HEX, "hex");
 const server = new rpc.Server(RPC);
 
 const sc = {
@@ -69,10 +76,15 @@ function attestationMessage(id, requestHash, responseHash, latencyMs, ok) {
 
 function decodeTxResources(envelopeXdr) {
   const b64 = envelopeXdr.toXDR("base64");
+  // Sanitized child environment: pass only PATH / SystemRoot, never secrets
   const dec = execFileSync(
     "stellar",
     ["xdr", "decode", "--type", "TransactionEnvelope", "--input", "single-base64", "--output", "json"],
-    { input: b64, encoding: "utf8" }
+    {
+      input: b64,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH || "", SystemRoot: process.env.SystemRoot || "" },
+    }
   );
   const j = JSON.parse(dec);
   const res = j.tx.tx.ext.v1.resources;
@@ -105,7 +117,7 @@ async function execute(method, args) {
   const prepared = await server.prepareTransaction(tx);
   prepared.sign(AGENT);
   const sent = await server.sendTransaction(prepared);
-  if (sent.status === "ERROR") throw new Error(JSON.stringify(sent.errorResult));
+  if (sent.status !== "PENDING") throw new Error(JSON.stringify(sent));
   for (let i = 0; i < 40; i++) {
     const r = await server.getTransaction(sent.hash);
     if (r.status === "SUCCESS") return { hash: sent.hash, envelopeXdr: r.envelopeXdr, value: r.returnValue ? scValToNative(r.returnValue) : undefined };
@@ -115,13 +127,15 @@ async function execute(method, args) {
   throw new Error("timeout");
 }
 
-console.log(`Benchmarking v2.1 contract ${CONTRACT_ID} on Testnet...`);
+console.log(`Benchmarking v2.2 contract ${CONTRACT_ID} on Testnet...`);
 const reqHash = sha256(`bench-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`);
 const respHash = sha256("bench-response-payload");
 
-const lockSim = await simCall("lock", [sc.addr(AGENT.publicKey()), sc.addr(ORACLE), sc.bytes(reqHash), sc.u32(120), sc.i128(5_000_000)]);
-const sponsoredSim = await simCall("lock_sponsored", [sc.addr(AGENT.publicKey()), sc.addr(ORACLE), sc.bytes(reqHash), sc.u32(120), sc.i128(5_000_000)]);
-const lockRes = await execute("lock", [sc.addr(AGENT.publicKey()), sc.addr(ORACLE), sc.bytes(reqHash), sc.u32(120), sc.i128(5_000_000)]);
+// v2.2: lock and lock_sponsored take 6 args (added max_latency_ms slippage guard)
+const lockArgs = [sc.addr(AGENT.publicKey()), sc.addr(ORACLE), sc.bytes(reqHash), sc.u32(120), sc.i128(5_000_000), sc.u32(3500)];
+const lockSim = await simCall("lock", lockArgs);
+const sponsoredSim = await simCall("lock_sponsored", lockArgs);
+const lockRes = await execute("lock", lockArgs);
 const escrowId = BigInt(lockRes.value);
 const { secretKey } = ml_dsa44.keygen(new Uint8Array(PQ_SEED));
 const msg = attestationMessage(escrowId, reqHash, respHash, 240, true);
@@ -135,7 +149,7 @@ const fmtXlm = (s) => `${(s / 1e7).toFixed(5)} XLM`;
 
 const md = `# Stellar Protocol 30 — CAP-0087 \`ML-DSA-44\` Benchmark
 
-Measured directly via Soroban RPC + \`stellar xdr decode\` against live Testnet contract \`${CONTRACT_ID}\` on **${new Date().toISOString().slice(0, 10)}**.
+Measured directly via Soroban RPC + \`stellar xdr decode\` against live Testnet v2.2 contract \`${CONTRACT_ID}\` on **${new Date().toISOString().slice(0, 10)}**.
 
 - **Contract:** [${CONTRACT_ID}](https://stellar.expert/explorer/testnet/contract/${CONTRACT_ID})
 - **Benchmark Lock TX:** [\`${lockRes.hash.slice(0, 16)}…\`](https://stellar.expert/explorer/testnet/tx/${lockRes.hash})
@@ -153,7 +167,7 @@ ${rows
   .join("\n")}
 
 ## Key Takeaway
-Native host-function verification (\`env.crypto().ml_dsa_44_verify\`) via Stellar Protocol 30 **CAP-0087** executes a full post-quantum escrow settlement (signature verification + snapshotted SLA check + bond encumbrance release + SAC token transfer + TTL bumps) using only **${budgetPct(settleMetrics.instructions)}** of a single transaction's CPU budget for **${fmtXlm(settleMetrics.minResourceFeeStroops)}** in resource fee. Pure-WASM lattice verification inside a smart contract would typically exceed Soroban's instruction limit.
+Native host-function verification (\`env.crypto().ml_dsa_44_verify\`) via Stellar Protocol 30 **CAP-0087** executes a full post-quantum escrow settlement (versioned key lookup + ML-DSA-44 signature verification + snapshotted SLA check + bond encumbrance release + SAC token transfer + 30-day core TTL bumps) using only **${budgetPct(settleMetrics.instructions)}** of a single transaction's CPU budget for **${fmtXlm(settleMetrics.minResourceFeeStroops)}** in resource fee. Pure-WASM lattice verification inside a smart contract would typically exceed Soroban's instruction limit.
 `;
 
 fs.writeFileSync(path.join(root, "docs", "CAP0087_BENCHMARK.md"), md);

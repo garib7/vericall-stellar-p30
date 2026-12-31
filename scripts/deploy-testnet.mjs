@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 /**
- * One-command Stellar Testnet deployment for Orbit Escrow v2.1.
+ * One-command Stellar Testnet deployment for Orbit Escrow v2.2.
+ *   cd apps/web && npm ci && cd ../..
  *   node scripts/deploy-testnet.mjs
  * Builds the WASM, creates + funds accounts (Friendbot), generates an ML-DSA-44 verifier key,
  * deploys atomically via __constructor (no init front-run window), registers 3 providers
- * (oracle, weather, and dedicated custom-API sandbox) with SLA bonds and anti-Sybil promo pools,
- * then writes apps/web/.env.local (mode 0600) and deployments.testnet.json (public data only).
+ * (oracle, weather, and dedicated custom-API sandbox) with SLA bonds and sponsor-isolated
+ * anti-Sybil promo pools, then writes apps/web/.env.local + .testnet_keys.json (mode 0600)
+ * and deployments.testnet.json (public metadata only).
  */
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -31,6 +33,15 @@ const sh = (cmd, args, cwd = root, extraEnv = {}) =>
     stdio: ["ignore", "pipe", "inherit"],
   }).trim();
 
+function writeSecretFile(filePath, content) {
+  fs.writeFileSync(filePath, content, { mode: 0o600 });
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Windows NTFS ignores POSIX chmod; keep secret files out of git (.gitignore)
+  }
+}
+
 async function fund(label) {
   const kp = Keypair.random();
   const r = await fetch(`https://friendbot.stellar.org?addr=${kp.publicKey()}`);
@@ -48,7 +59,7 @@ async function invoke(kp, contractId, method, args) {
   const prepared = await server.prepareTransaction(tx);
   prepared.sign(kp);
   const sent = await server.sendTransaction(prepared);
-  if (sent.status === "ERROR") throw new Error(JSON.stringify(sent.errorResult));
+  if (sent.status !== "PENDING") throw new Error(JSON.stringify(sent));
   for (let i = 0; i < 40; i++) {
     const r = await server.getTransaction(sent.hash);
     if (r.status === "SUCCESS") return sent.hash;
@@ -62,7 +73,7 @@ const addr = (a) => new Address(a).toScVal();
 const i128 = (n) => nativeToScVal(BigInt(n), { type: "i128" });
 const u32 = (n) => nativeToScVal(n, { type: "u32" });
 
-console.log("1/6 build contract (v2.1)");
+console.log("1/6 build contract (v2.2)");
 const contractDir = path.join(root, "contracts", "orbit-escrow");
 sh("stellar", ["contract", "build"], contractDir);
 const wasmCandidates = [
@@ -87,7 +98,6 @@ const pkHex = Buffer.from(publicKey).toString("hex");
 const sac = Asset.native().contractId(PASS);
 
 console.log("4/6 atomic deploy with __constructor");
-// Pass secret via STELLAR_ACCOUNT / STELLAR_SIGN_WITH_KEY env vars (LOW-02: avoids leaking secret in CLI args)
 const contractId = sh(
   "stellar",
   [
@@ -112,14 +122,15 @@ const contractId = sh(
   .pop();
 console.log(`  contract ${contractId}`);
 
-console.log("5/6 register 3 providers (oracle, weather, custom sandbox) + fund promo pools");
-const bond = 500_000_000; // 50 XLM
+console.log("5/6 register 3 providers (oracle, weather, custom sandbox) + fund sponsor-isolated promo pools");
+const bond = 1_000_000_000; // 100 XLM bond per provider (resilient for live judging)
 const txO = await invoke(oracle, contractId, "register_provider", [addr(oracle.publicKey()), i128(5_000_000), u32(3500), i128(bond)]);
 const txW = await invoke(weather, contractId, "register_provider", [addr(weather.publicKey()), i128(3_500_000), u32(5000), i128(bond)]);
 const txC = await invoke(custom, contractId, "register_provider", [addr(custom.publicKey()), i128(2_500_000), u32(5000), i128(bond)]);
-const txPromoO = await invoke(oracle, contractId, "fund_promo", [addr(oracle.publicKey()), addr(oracle.publicKey()), i128(200_000_000), u32(2)]);
-const txPromoW = await invoke(weather, contractId, "fund_promo", [addr(weather.publicKey()), addr(weather.publicKey()), i128(140_000_000), u32(2)]);
-const txPromoC = await invoke(custom, contractId, "fund_promo", [addr(custom.publicKey()), addr(custom.publicKey()), i128(100_000_000), u32(2)]);
+// per_wallet = 20 on Testnet demo so multiple judges can exercise sponsored trials freely
+const txPromoO = await invoke(oracle, contractId, "fund_promo", [addr(oracle.publicKey()), addr(oracle.publicKey()), i128(400_000_000), u32(20)]);
+const txPromoW = await invoke(weather, contractId, "fund_promo", [addr(weather.publicKey()), addr(weather.publicKey()), i128(350_000_000), u32(20)]);
+const txPromoC = await invoke(custom, contractId, "fund_promo", [addr(custom.publicKey()), addr(custom.publicKey()), i128(250_000_000), u32(20)]);
 
 console.log("6/6 write config (mode 0600 for secret files)");
 const env = [
@@ -133,15 +144,14 @@ const env = [
   `ORBIT_PQ_SEED_HEX=${seedHex}`,
   "",
 ].join("\n");
-fs.writeFileSync(path.join(webDir, ".env.local"), env, { mode: 0o600 });
-fs.writeFileSync(
+writeSecretFile(path.join(webDir, ".env.local"), env);
+writeSecretFile(
   path.join(root, ".testnet_keys.json"),
   JSON.stringify(
     { admin: admin.secret(), agent: agent.secret(), oracle: oracle.secret(), weather: weather.secret(), custom: custom.secret() },
     null,
     2
-  ),
-  { mode: 0o600 }
+  )
 );
 fs.writeFileSync(
   path.join(root, "deployments.testnet.json"),
@@ -149,7 +159,7 @@ fs.writeFileSync(
     {
       network: "testnet",
       protocol: 30,
-      version: "v2.1-hardened",
+      version: "v2.2-hardened",
       contractId,
       nativeXlmSac: sac,
       admin: admin.publicKey(),

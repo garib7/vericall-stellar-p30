@@ -214,7 +214,7 @@ export const DICT: Record<Lang, Dict> = {
     thEncumbered: "Reserved",
     thPromoPool: "Promo Pool",
     thSla: "SLA",
-    contractLabel: "Contract (v2.1)",
+    contractLabel: "Contract (v2.2)",
     ecoHeading: "AI Agent & Developer Ecosystem",
     ecoDesc: "Real HTTP 402 payment-required gateway, machine-readable x402 manifest, zero-dependency SDK, stdio MCP server, and CAP-0087 benchmark.",
     ecoManifest: "Live x402 Manifest",
@@ -228,7 +228,7 @@ export const DICT: Record<Lang, Dict> = {
     freighterMissing: "Freighter extension not detected. Install Freighter or keep Demo Agent mode.",
     freighterWrongNet: "Freighter is not on TESTNET. Switch Freighter to TESTNET before signing.",
     freighterRejected: "Freighter access rejected.",
-    footer: "Every button sends real transactions to Stellar Testnet (Protocol 30 v2.1). Nothing is mocked. Source: github.com/garib7/vericall-stellar-p30",
+    footer: "Every button sends real transactions to Stellar Testnet (Protocol 30 v2.2). Nothing is mocked. Source: github.com/garib7/vericall-stellar-p30",
   },
   tr: {
     tagline:
@@ -326,7 +326,7 @@ export const DICT: Record<Lang, Dict> = {
     thEncumbered: "Rezerve",
     thPromoPool: "Promo Havuzu",
     thSla: "SLA",
-    contractLabel: "Kontrat (v2.1)",
+    contractLabel: "Kontrat (v2.2)",
     ecoHeading: "Yapay Zeka Ajanı ve Geliştirici Ekosistemi",
     ecoDesc: "Gerçek HTTP 402 geçidi, makine tarafından okunabilir x402 bildirimi, sıfır bağımlılıklı SDK, stdio MCP sunucusu ve CAP-0087 ölçümü.",
     ecoManifest: "Canlı x402 Bildirimi",
@@ -340,7 +340,7 @@ export const DICT: Record<Lang, Dict> = {
     freighterMissing: "Freighter eklentisi bulunamadı. Kurun veya Demo Ajan modunu kullanın.",
     freighterWrongNet: "Freighter TESTNET üzerinde değil. İmzalamadan önce TESTNET'e geçin.",
     freighterRejected: "Freighter erişimi reddedildi.",
-    footer: "Her buton Stellar Testnet'e (Protokol 30 v2.1) gerçek işlem gönderir. Hiçbir veri sahte değildir. Kaynak: github.com/garib7/vericall-stellar-p30",
+    footer: "Her buton Stellar Testnet'e (Protokol 30 v2.2) gerçek işlem gönderir. Hiçbir veri sahte değildir. Kaynak: github.com/garib7/vericall-stellar-p30",
   },
   zh: {
     tagline: "AI 代理按次付费调用 API。抗量子验证者对真实结果签名，Stellar 链上原生验签，违约提供方将损失保证金。",
@@ -435,7 +435,7 @@ export const DICT: Record<Lang, Dict> = {
     thEncumbered: "已预留",
     thPromoPool: "补贴池",
     thSla: "SLA",
-    contractLabel: "合约 (v2.1)",
+    contractLabel: "合约 (v2.2)",
     ecoHeading: "AI 代理与开发者生态",
     ecoDesc: "真实 HTTP 402 网关、x402 发现清单、零依赖 SDK、stdio MCP 与 CAP-0087 基准测试。",
     ecoManifest: "实时 x402 清单",
@@ -449,7 +449,7 @@ export const DICT: Record<Lang, Dict> = {
     freighterMissing: "未检测到 Freighter 扩展。",
     freighterWrongNet: "请先将 Freighter 切换至 TESTNET。",
     freighterRejected: "已拒绝 Freighter 授权。",
-    footer: "每个按钮都向 Stellar 测试网（协议 30 v2.1）发送真实交易。源码：github.com/garib7/vericall-stellar-p30",
+    footer: "每个按钮都向 Stellar 测试网（协议 30 v2.2）发送真实交易。源码：github.com/garib7/vericall-stellar-p30",
   },
   es: {
     tagline:
@@ -546,7 +546,7 @@ export const DICT: Record<Lang, Dict> = {
     thEncumbered: "Reservado",
     thPromoPool: "Fondo Promo",
     thSla: "SLA",
-    contractLabel: "Contrato (v2.1)",
+    contractLabel: "Contrato (v2.2)",
     ecoHeading: "Ecosistema para Agentes IA y Desarrolladores",
     ecoDesc: "Pasarela real HTTP 402, manifiesto x402, SDK sin dependencias, MCP stdio y benchmark CAP-0087.",
     ecoManifest: "Manifiesto x402",
@@ -560,7 +560,7 @@ export const DICT: Record<Lang, Dict> = {
     freighterMissing: "Extensión Freighter no detectada.",
     freighterWrongNet: "Cambia Freighter a TESTNET antes de firmar.",
     freighterRejected: "Acceso a Freighter rechazado.",
-    footer: "Cada botón envía transacciones reales a Stellar Testnet (Protocolo 30 v2.1). Código: github.com/garib7/vericall-stellar-p30",
+    footer: "Cada botón envía transacciones reales a Stellar Testnet (Protocolo 30 v2.2). Código: github.com/garib7/vericall-stellar-p30",
   },
   ru: {
     tagline:
@@ -657,7 +657,7 @@ export const DICT: Record<Lang, Dict> = {
     thEncumbered: "Резерв",
     thPromoPool: "Промо-пул",
     thSla: "SLA",
-    contractLabel: "Контракт (v2.1)",
+    contractLabel: "Контракт (v2.2)",
     ecoHeading: "Экосистема для ИИ-агентов и разработчиков",
     ecoDesc: "Реальный шлюз HTTP 402, манифест x402, SDK без зависимостей, MCP stdio и бенчмарк CAP-0087.",
     ecoManifest: "Манифест x402",
@@ -671,7 +671,7 @@ export const DICT: Record<Lang, Dict> = {
     freighterMissing: "Расширение Freighter не найдено.",
     freighterWrongNet: "Переключите Freighter на TESTNET.",
     freighterRejected: "Доступ к Freighter отклонён.",
-    footer: "Каждая кнопка отправляет реальные транзакции в Stellar Testnet (Протокол 30 v2.1). Код: github.com/garib7/vericall-stellar-p30",
+    footer: "Каждая кнопка отправляет реальные транзакции в Stellar Testnet (Протокол 30 v2.2). Код: github.com/garib7/vericall-stellar-p30",
   },
   ja: {
     tagline:
@@ -768,7 +768,7 @@ export const DICT: Record<Lang, Dict> = {
     thEncumbered: "予約済",
     thPromoPool: "プロモプール",
     thSla: "SLA",
-    contractLabel: "コントラクト (v2.1)",
+    contractLabel: "コントラクト (v2.2)",
     ecoHeading: "AIエージェント・開発者エコシステム",
     ecoDesc: "実HTTP 402ゲートウェイ、x402マニフェスト、依存ゼロSDK、MCP stdio、CAP-0087ベンチマーク。",
     ecoManifest: "x402 マニフェスト",
@@ -782,6 +782,6 @@ export const DICT: Record<Lang, Dict> = {
     freighterMissing: "Freighter拡張機能が見つかりません。",
     freighterWrongNet: "FreighterをTESTNETに切り替えてください。",
     freighterRejected: "Freighter接続が拒否されました。",
-    footer: "すべてのボタンはStellar Testnet（Protocol 30 v2.1）に実トランザクションを送信します。github.com/garib7/vericall-stellar-p30",
+    footer: "すべてのボタンはStellar Testnet（Protocol 30 v2.2）に実トランザクションを送信します。github.com/garib7/vericall-stellar-p30",
   },
 };

@@ -1,4 +1,5 @@
 import {
+  Account,
   Address,
   Contract,
   Keypair,
@@ -10,11 +11,23 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 
-export const NETWORK_PASSPHRASE = Networks.TESTNET;
+export const NETWORK_PASSPHRASE =
+  process.env.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
 export const RPC_URL = process.env.STELLAR_RPC_URL || "https://soroban-testnet.stellar.org";
+/** Public RPC URL safe to expose in /.well-known/x402 (never leaks private API-keyed STELLAR_RPC_URL). */
+export const PUBLIC_RPC_URL =
+  process.env.NEXT_PUBLIC_STELLAR_RPC_URL || "https://soroban-testnet.stellar.org";
 export const CONTRACT_ID = process.env.NEXT_PUBLIC_ORBIT_CONTRACT_ID || "";
 export const XLM_SAC = process.env.NEXT_PUBLIC_XLM_SAC || "";
-export const server = () => new rpc.Server(RPC_URL);
+
+/** Static valid Ed25519 zero account used strictly for read-only Soroban simulations (cuts RPC calls in half). */
+const DUMMY_SIM_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+let cachedServer: rpc.Server | null = null;
+export const server = () => {
+  if (!cachedServer) cachedServer = new rpc.Server(RPC_URL);
+  return cachedServer;
+};
 
 export const explorerTx = (h: string) => `https://stellar.expert/explorer/testnet/tx/${h}`;
 export const explorerContract = (c: string) => `https://stellar.expert/explorer/testnet/contract/${c}`;
@@ -41,9 +54,11 @@ function enqueueBySigner<T>(pubKey: string, task: () => Promise<T>): Promise<T> 
   const prev = signerQueues.get(pubKey) ?? Promise.resolve();
   const next = prev.catch(() => {}).then(task);
   signerQueues.set(pubKey, next);
-  next.finally(() => {
-    if (signerQueues.get(pubKey) === next) signerQueues.delete(pubKey);
-  }).catch(() => {});
+  next
+    .finally(() => {
+      if (signerQueues.get(pubKey) === next) signerQueues.delete(pubKey);
+    })
+    .catch(() => {});
   return next;
 }
 
@@ -62,9 +77,19 @@ async function invokeOnce(
   const prepared = await s.prepareTransaction(tx);
   prepared.sign(signer);
   const sent = await s.sendTransaction(prepared);
-  if (sent.status === "ERROR") throw new Error(`send failed: ${JSON.stringify(sent.errorResult)}`);
-  for (let i = 0; i < 40; i++) {
-    const r = await s.getTransaction(sent.hash);
+  if (sent.status !== "PENDING") {
+    const detail = sent.status === "ERROR" ? JSON.stringify(sent.errorResult) : sent.status;
+    throw new Error(`send failed (${sent.status}): ${detail}`);
+  }
+  for (let i = 0; i < 35; i++) {
+    let r;
+    try {
+      r = await s.getTransaction(sent.hash);
+    } catch {
+      // Transient RPC network hiccup while polling — retry next tick rather than orphaning confirmed TX
+      await new Promise((res) => setTimeout(res, 1000));
+      continue;
+    }
     if (r.status === "SUCCESS") {
       return {
         hash: sent.hash,
@@ -78,7 +103,7 @@ async function invokeOnce(
   throw new Error(`timeout waiting for ${sent.hash}`);
 }
 
-/** Build -> simulate -> sign -> submit -> wait, serialized per signer with automatic 1x tx_bad_seq retry. */
+/** Build -> simulate -> sign -> submit -> wait, serialized per signer with backoff retries on tx_bad_seq / TRY_AGAIN_LATER. */
 export async function invoke(
   signer: Keypair,
   method: string,
@@ -86,27 +111,30 @@ export async function invoke(
   contractId = CONTRACT_ID
 ): Promise<TxResult> {
   return enqueueBySigner(signer.publicKey(), async () => {
-    try {
-      return await invokeOnce(signer, method, args, contractId);
-    } catch (e) {
-      const msg = (e as Error).message || "";
-      if (msg.includes("txBadSeq") || msg.includes("tx_bad_seq")) {
-        await new Promise((r) => setTimeout(r, 800));
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
         return await invokeOnce(signer, method, args, contractId);
+      } catch (e) {
+        lastErr = e;
+        const msg = (e as Error).message || "";
+        const retryable =
+          msg.includes("txBadSeq") ||
+          msg.includes("tx_bad_seq") ||
+          msg.includes("TRY_AGAIN_LATER");
+        if (!retryable || attempt === 2) throw e;
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1) + Math.floor(Math.random() * 250)));
       }
-      throw e;
     }
+    throw lastErr;
   });
 }
 
-/** Read-only call through simulation. */
+/** Read-only Soroban call through simulation using a static dummy account (1 RPC call, zero secret dependency). */
 export async function read(method: string, args: xdr.ScVal[], contractId = CONTRACT_ID): Promise<unknown> {
   const s = server();
-  const kp = Keypair.random();
-  const secret = process.env.ORBIT_AGENT_SECRET;
-  const pub = secret ? Keypair.fromSecret(secret).publicKey() : kp.publicKey();
-  const account = await s.getAccount(pub);
-  const tx = new TransactionBuilder(account, { fee: "100000", networkPassphrase: NETWORK_PASSPHRASE })
+  const dummyAccount = new Account(DUMMY_SIM_SOURCE, "0");
+  const tx = new TransactionBuilder(dummyAccount, { fee: "100000", networkPassphrase: NETWORK_PASSPHRASE })
     .addOperation(new Contract(contractId).call(method, ...args))
     .setTimeout(30)
     .build();
@@ -125,14 +153,23 @@ export async function xlmBalance(account: string): Promise<bigint> {
   return BigInt(v as bigint);
 }
 
-/** Map Soroban contract error codes to clear human descriptions. */
+/** Map all Soroban Orbit Escrow contract error codes (#2..#16) & crypto traps to clear human descriptions. */
 export function explainContractError(raw: string): string {
+  if (raw.includes("Error(Contract, #2)")) return "NotInit (#2): contract is not initialized.";
+  if (raw.includes("Error(Contract, #3)")) return "UnknownProvider (#3): provider is not registered.";
+  if (raw.includes("Error(Contract, #4)")) return "UnknownEscrow (#4): escrow ID does not exist.";
+  if (raw.includes("Error(Contract, #5)")) return "NotOpen (#5): escrow is already settled or reclaimed.";
+  if (raw.includes("Error(Contract, #6)")) return "NotExpired (#6): escrow has not expired yet.";
+  if (raw.includes("Error(Contract, #7)")) return "Expired (#7): escrow expired before settlement.";
+  if (raw.includes("Error(Contract, #8)")) return "BadParams (#8): invalid call parameters or timeout bounds.";
   if (raw.includes("Error(Contract, #9)")) return "BudgetExceeded (#9): call price exceeds payer SpendGuard cap.";
   if (raw.includes("Error(Contract, #10)")) return "Paused (#10): provider is halted by the admin kill-switch.";
   if (raw.includes("Error(Contract, #11)")) return "BondTooLow (#11): provider unencumbered bond cannot cover 2x SLA slash.";
   if (raw.includes("Error(Contract, #12)")) return "PriceSlippage (#12): provider price exceeds caller max_price guard.";
   if (raw.includes("Error(Contract, #13)")) return "PromoExhausted (#13): sponsored free-trial pool is empty.";
   if (raw.includes("Error(Contract, #14)")) return "PromoLimitReached (#14): this wallet has used its free-trial quota.";
+  if (raw.includes("Error(Contract, #15)")) return "Unauthorized (#15): caller is not authorized for this operation.";
+  if (raw.includes("Error(Contract, #16)")) return "SlaSlippage (#16): provider max_latency_ms exceeds caller SLA guard.";
   if (raw.includes("Error(Crypto, InvalidInput)")) return "ML-DSA-44 verification failed on-chain (Error(Crypto, InvalidInput)).";
   return raw;
 }

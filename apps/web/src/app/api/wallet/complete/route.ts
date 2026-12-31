@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
-import { Address, Keypair, Transaction, TransactionBuilder, scValToNative } from "@stellar/stellar-sdk";
+import { Keypair, scValToNative } from "@stellar/stellar-sdk";
 import {
   CONTRACT_ID,
-  NETWORK_PASSPHRASE,
   explainContractError,
   explorerTx,
   invoke,
@@ -12,8 +11,10 @@ import {
   server,
   xlmBalance,
 } from "@/lib/chain";
+import { checkRateLimit, requireJsonContentType } from "@/lib/http";
 import { attestationMessage, hex, isValidHex32, sha256, signAttestation } from "@/lib/pq";
 import { oracleProvider, weatherProvider } from "@/lib/providers";
+import { assertOrbitLockTx } from "@/lib/xdr-guard";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -26,42 +27,18 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 type OnchainEscrow = {
   payer: string;
   provider: string;
+  amount: bigint | number | string;
   request_hash: Uint8Array | Buffer | number[];
+  state: unknown;
   sponsored?: boolean;
 };
 
-/** Strictly verify that a user-signed XDR calls `lock` or `lock_sponsored` on OUR exact contract. */
-function assertOrbitLockTx(signedXdr: string): Transaction {
-  const tx = TransactionBuilder.fromXDR(signedXdr, NETWORK_PASSPHRASE) as Transaction;
-  if (!tx.operations || tx.operations.length !== 1) {
-    throw new Error("Signed transaction must contain exactly 1 operation.");
-  }
-  const op = tx.operations[0] as {
-    type?: string;
-    func?: {
-      switch?: () => { name?: string };
-      invokeContract?: () => {
-        contractAddress: () => Parameters<typeof Address.fromScAddress>[0];
-        functionName: () => { toString: () => string };
-      };
-    };
-  };
-  if (op.type !== "invokeHostFunction" || !op.func || op.func.switch?.().name !== "hostFunctionTypeInvokeContract") {
-    throw new Error("Operation must be a Soroban invokeContract call.");
-  }
-  const invokeArgs = op.func.invokeContract!();
-  const targetContract = Address.fromScAddress(invokeArgs.contractAddress()).toString();
-  const fnName = invokeArgs.functionName().toString();
-  if (targetContract !== CONTRACT_ID) {
-    throw new Error(`Unexpected target contract (${targetContract}). Must target ${CONTRACT_ID}.`);
-  }
-  if (fnName !== "lock" && fnName !== "lock_sponsored") {
-    throw new Error(`Unexpected contract function '${fnName}'. Only lock / lock_sponsored allowed.`);
-  }
-  return tx;
-}
-
 export async function POST(req: Request) {
+  const ctErr = requireJsonContentType(req);
+  if (ctErr) return ctErr;
+  const rlErr = checkRateLimit(req, "wallet-complete", 20, 60_000);
+  if (rlErr) return rlErr;
+
   const body = await req.json().catch(() => ({}));
   const signedXdr = typeof body.signedXdr === "string" ? body.signedXdr.trim() : "";
   const requestHashHex = typeof body.requestHashHex === "string" ? body.requestHashHex.trim() : "";
@@ -70,13 +47,19 @@ export async function POST(req: Request) {
   if (!signedXdr || !isValidHex32(requestHashHex)) {
     return NextResponse.json({ error: "Missing signedXdr or valid 64-hex requestHashHex." }, { status: 400 });
   }
-  if (!relayerSecret || !CONTRACT_ID) {
+  if (!relayerSecret || !CONTRACT_ID || !ORACLE_ADDR || !WEATHER_ADDR) {
     return NextResponse.json({ error: "Server relayer not configured." }, { status: 500 });
   }
 
-  let tx: Transaction;
+  let validated;
   try {
-    tx = assertOrbitLockTx(signedXdr);
+    validated = assertOrbitLockTx(signedXdr, {
+      expectedContractId: CONTRACT_ID,
+      allowedProviders: [ORACLE_ADDR, WEATHER_ADDR],
+      expectedRequestHashHex: requestHashHex,
+      minTimeoutLedgers: 12,
+      maxTimeoutLedgers: 360,
+    });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 400 });
   }
@@ -85,16 +68,24 @@ export async function POST(req: Request) {
 
   try {
     const s = server();
-    const sent = await s.sendTransaction(tx);
-    if (sent.status === "ERROR") {
-      throw new Error(`send failed: ${JSON.stringify(sent.errorResult)}`);
+    const sent = await s.sendTransaction(validated.tx);
+    if (sent.status !== "PENDING") {
+      const detail = sent.status === "ERROR" ? JSON.stringify(sent.errorResult) : sent.status;
+      return NextResponse.json({ error: `Transaction not accepted (${sent.status}): ${detail}` }, { status: 409 });
     }
 
     let id: bigint | null = null;
-    for (let i = 0; i < 40; i++) {
-      const r = await s.getTransaction(sent.hash);
+    for (let i = 0; i < 35; i++) {
+      let r;
+      try {
+        r = await s.getTransaction(sent.hash);
+      } catch {
+        await sleep(1000);
+        continue;
+      }
       if (r.status === "SUCCESS") {
-        id = BigInt(scValToNative(r.returnValue!));
+        if (!r.returnValue) throw new Error(`lock transaction succeeded without return value: ${sent.hash}`);
+        id = BigInt(scValToNative(r.returnValue));
         break;
       }
       if (r.status === "FAILED") {
@@ -106,13 +97,22 @@ export async function POST(req: Request) {
       throw new Error(`timeout waiting for ${sent.hash}`);
     }
 
-    // CRIT-02: Derive ALL attestation inputs directly from on-chain Escrow state (never trust client fields)
+    // Derive ALL attestation inputs directly from on-chain Escrow state (never trust client fields)
     const escrow = (await read("escrow", [sc.u64(id)])) as OnchainEscrow | null;
     if (!escrow) throw new Error(`Escrow #${id} not found on-chain after confirmation.`);
+
+    const isOpen =
+      escrow.state === 0 ||
+      escrow.state === "Open" ||
+      (Array.isArray(escrow.state) && escrow.state[0] === "Open");
+    if (!isOpen) {
+      return NextResponse.json({ error: `Escrow #${id} is already settled.` }, { status: 409 });
+    }
 
     const onchainReqHash = new Uint8Array(Buffer.from(escrow.request_hash as Uint8Array));
     const onchainProvider = escrow.provider;
     const onchainPayer = escrow.payer;
+    const lockedAmount = BigInt(escrow.amount ?? 0);
     const sponsored = Boolean(escrow.sponsored);
 
     const providerName: "oracle" | "weather" | null =
@@ -124,7 +124,7 @@ export async function POST(req: Request) {
       );
     }
 
-    const before = !sponsored ? await xlmBalance(onchainPayer).catch(() => 0n) : 0n;
+    const postLockBal = !sponsored ? await xlmBalance(onchainPayer).catch(() => 0n) : 0n;
     steps.push({
       step: sponsored
         ? `Escrow #${id} locked via Freighter (Sponsored Free-Trial)`
@@ -133,7 +133,7 @@ export async function POST(req: Request) {
       url: explorerTx(sent.hash),
     });
 
-    // Always run real provider with NO client-controlled fault injection!
+    // Always run real provider with NO client-controlled fault injection
     const t0 = performance.now();
     const data = providerName === "oracle" ? await oracleProvider() : await weatherProvider(0);
     const latencyMs = Math.round(performance.now() - t0);
@@ -144,12 +144,10 @@ export async function POST(req: Request) {
       detail: `${latencyMs} ms · ${data.sources_ok}/${data.readings.length} sources · ${data.quality_note}`,
     });
 
-    // Sign ORBIT2 ML-DSA-44 attestation using on-chain requestHash
     const msg = attestationMessage({ id, requestHash: onchainReqHash, responseHash, latencyMs, ok });
     const sig = signAttestation(msg);
     steps.push({ step: `ML-DSA-44 signature (${sig.length} B)`, detail: hex(sig).slice(0, 48) + "…" });
 
-    // Permissionless settle relayed by server gas payer (payout/refund+slash go straight to user wallet or promo pool)
     const relayer = Keypair.fromSecret(relayerSecret);
     let settleError: string | null = null;
     let settleTx: string | null = null;
@@ -170,8 +168,12 @@ export async function POST(req: Request) {
       steps.push({ step: "Contract REJECTED the settlement", detail: settleError });
     }
 
-    const after = !sponsored ? await xlmBalance(onchainPayer).catch(() => before) : 0n;
+    // Audit H-3 fix: include the pre-settlement `lockedAmount` so Wallet Δ accurately reflects
+    // net change (-amount on Released, +2*amount on Refunded, -amount if still Open).
+    const afterBal = !sponsored ? await xlmBalance(onchainPayer).catch(() => postLockBal) : 0n;
+    const netDelta = sponsored ? 0n : afterBal - postLockBal - lockedAmount;
     const prov = await read("provider", [sc.addr(onchainProvider)]);
+
     return NextResponse.json({
       escrowId: id.toString(),
       fault: sponsored ? "sponsored" : "none",
@@ -184,7 +186,7 @@ export async function POST(req: Request) {
       settleTx,
       steps,
       data,
-      agentDeltaStroops: sponsored ? "0" : (after - before).toString(),
+      agentDeltaStroops: netDelta.toString(),
       providerStats: JSON.parse(JSON.stringify(prov, (_, x) => (typeof x === "bigint" ? x.toString() : x))),
       ledger: await ledgerNow(),
     });

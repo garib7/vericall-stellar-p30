@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { CONTRACT_ID, explorerContract, ledgerNow, read, sc, xlmBalance } from "@/lib/chain";
-import { hex, pqKeypair } from "@/lib/pq";
+import { pqPublicKeyFingerprint } from "@/lib/pq";
 
 export const dynamic = "force-dynamic";
 
@@ -15,12 +15,12 @@ export async function GET(req: Request) {
     const out: Record<string, unknown> = {
       network: "stellar-testnet",
       protocol: 30,
-      version: "2.1.0",
+      version: "2.2.0",
       contract: CONTRACT_ID,
       explorer: explorerContract(CONTRACT_ID),
       ledger,
       nextEscrowId: Number(nextIdRaw ?? 1),
-      pqPublicKeyFingerprint: hex(pqKeypair().publicKey).slice(0, 32),
+      pqPublicKeyFingerprint: pqPublicKeyFingerprint(),
     };
 
     const secret = process.env.ORBIT_AGENT_SECRET;

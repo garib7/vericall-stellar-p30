@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { CONTRACT_ID, NETWORK_PASSPHRASE, RPC_URL, XLM_SAC, ledgerNow, read, sc } from "@/lib/chain";
-import { hex, pqKeypair } from "@/lib/pq";
+import { CONTRACT_ID, NETWORK_PASSPHRASE, PUBLIC_RPC_URL, XLM_SAC, ledgerNow, read, sc } from "@/lib/chain";
+import { pqPublicKeyFingerprint } from "@/lib/pq";
 
 export const dynamic = "force-dynamic";
 
@@ -23,6 +23,9 @@ type OnchainProvider = {
 
 type OnchainPromo = {
   pool: bigint | number | string;
+  admin_pool?: bigint | number | string;
+  provider_pool?: bigint | number | string;
+  slashed_pool?: bigint | number | string;
   per_wallet: number;
 };
 
@@ -52,6 +55,7 @@ export async function GET() {
       const bondXlm = p ? Number(BigInt(p.bond)) / 1e7 : 0;
       const encumberedXlm = p ? Number(BigInt(p.encumbered ?? 0)) / 1e7 : 0;
       const promoPoolXlm = pr ? Number(BigInt(pr.pool)) / 1e7 : 0;
+      const slashedPoolXlm = pr ? Number(BigInt(pr.slashed_pool ?? 0)) / 1e7 : 0;
 
       providers[k] = {
         address: addr,
@@ -64,6 +68,7 @@ export async function GET() {
         served: Number(p?.served ?? 0),
         breached: Number(p?.breached ?? 0),
         promoPoolXlm,
+        slashedPoolXlm,
         promoPerWallet: Number(pr?.per_wallet ?? 0),
       };
 
@@ -94,11 +99,11 @@ export async function GET() {
     const manifest = {
       x402Version: 1,
       protocol: "orbit-escrow",
-      version: "2.1.0",
+      version: "2.2.0",
       network: "stellar:testnet",
       networkPassphrase: NETWORK_PASSPHRASE,
       protocolVersion: 30,
-      rpcUrl: RPC_URL,
+      rpcUrl: PUBLIC_RPC_URL,
       contractId: CONTRACT_ID,
       asset: {
         code: "XLM",
@@ -115,17 +120,22 @@ export async function GET() {
         context: "orbit-v2",
         signatureBytes: 2420,
         publicKeyBytes: 1312,
-        publicKeyFingerprint: hex(pqKeypair().publicKey).slice(0, 32),
+        publicKeyFingerprint: pqPublicKeyFingerprint(),
+        versionedKeys: true,
       },
       security: {
         atomicConstructor: true,
         slashMultiplier: 2,
         minBondRule: "bond - encumbered >= 2 * price",
         slaSnapshot: "Escrow.max_latency_ms",
-        slippageGuard: "max_price (lock + lock_sponsored)",
+        slippageGuard: "max_price + max_latency_ms (lock & lock_sponsored)",
+        timeoutBounds: "12..=360 ledgers (~1-30 min)",
         spendGuard: "set_budget",
         killSwitch: "set_paused",
         antiSybilPromo: true,
+        sponsorIsolatedPromo: true,
+        slashedPoolNonWithdrawable: true,
+        socketPinnedSsrf: true,
         withdrawals: ["withdraw_bond", "withdraw_promo"],
         auditDoc: "https://github.com/garib7/vericall-stellar-p30/blob/main/SECURITY.md",
       },
