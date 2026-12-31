@@ -16,6 +16,11 @@ Built for *Stellar Hacks: Full Orbit*. All code in this repository was written d
 ## The problem
 AI agents buy data and APIs one call at a time (x402-style). Today the buyer pays first and *hopes*. If the API is slow, wrong, or down, the money is gone.
 
+## Who it's for
+- **Autonomous AI Agent & MCP Developers:** Agents calling paid data/API endpoints via HTTP 402 (`@orbit-escrow/sdk` or `@orbit-escrow/mcp`) that need cryptographic proof of delivery, bounded spend caps (`SpendGuard`), and automatic refunds if an API breaches its SLA.
+- **Data, Oracle & API Providers:** Micro-API operators who want instant sub-cent per-call settlement on Stellar, verifiable trust differentiation via a staked SLA bond (2× slashing penalty on breach), and anti-Sybil sponsored free-trial pools to onboard new agent wallets.
+- **Security-Conscious & Enterprise Buyers:** Teams preparing for long-term cryptographic durability with native **NIST FIPS 204 (`ML-DSA-44`)** post-quantum settlement receipts verified directly on-chain under Stellar Protocol 30 (CAP-0087).
+
 ## How Orbit Escrow works (in 30 seconds)
 1. **Lock deposit:** The AI agent locks the call fee with BOTH `max_price` and `max_latency_ms` slippage guards in a Soroban escrow — or uses a provider-sponsored free trial (`lock_sponsored`) from a sponsor-isolated, anti-Sybil promo pool.
 2. **Real provider responds:** Live BTC price from 5 exchanges, Istanbul weather quorum from 3 agencies, **or any public HTTPS JSON API** via our dedicated `custom` sandbox provider and socket-pinned SSRF-safe gateway.
@@ -91,25 +96,57 @@ Full verification log: [docs/E2E_RUN_V2_2_2026-12-31.md](docs/E2E_RUN_V2_2_2026-
 - `LICENSE` — MIT License
 
 ## How to run & test (48 automated tests)
+
+### Option A — Try immediately (no local setup)
+- **Live Web App (Stellar Testnet):** https://orbit-escrow-stellar.vercel.app (1-click Testnet demo wallet or **Connect Freighter** for non-custodial signing)
+- **Live HTTP 402 API:** `curl -i https://orbit-escrow-stellar.vercel.app/api/x402/oracle` → retry with `-H "X-PAYMENT: demo"`
+
+### Option B — Run locally from source
+**Prerequisites:** Node.js 22+, Rust toolchain with `wasm32v1-none` target (`rustup target add wasm32v1-none`), and Stellar CLI 30+ (for contract deployment).
+
 ```bash
-# 1. Smart contract tests (34/34)
+# 1. Smart contract unit & adversarial tests (34/34)
 cd contracts/orbit-escrow && cargo test && cd ../..
 
-# 2. Install web dependencies first (also used by deploy & benchmark scripts)
+# 2. Install web dependencies first (also required by deploy & benchmark scripts)
 cd apps/web && npm ci
 
-# 3. Real-module Web security & XDR tests (8/8), typecheck & build
+# 3. Real-module Web security & Freighter XDR tests (8/8), typecheck & production build
 npm test && npx next typegen && npx tsc --noEmit && npm run build && cd ../..
 
-# 4. SDK & MCP tests (6/6)
+# 4. SDK & MCP Server tests (6/6)
 cd packages/orbit-sdk && npm test && cd ../..
 cd packages/orbit-mcp && npm test && cd ../..
 
-# 5. Deploy to Stellar Testnet & start local web app
+# 5. Deploy fresh contract to Stellar Testnet (writes gitignored apps/web/.env.local) & start app
 node scripts/deploy-testnet.mjs
 cd apps/web && npm run dev
+# Open http://localhost:3000
 ```
 
-## Honest notes
-- The verifier is currently a single trusted `ML-DSA-44` signer (rotatable cleanly without breaking in-flight escrows via versioned `rotate_pq_key`). An M-of-N threshold verifier committee + offline multisig admin is the natural mainnet production step.
-- Currently deployed on Stellar Testnet (Friendbot XLM). Zero mocked transactions.
+### Environment variables (no secrets committed — see `apps/web/.env.example`)
+Generated automatically into gitignored `apps/web/.env.local` by `node scripts/deploy-testnet.mjs`, or configure manually against an existing deployment:
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `NEXT_PUBLIC_ORBIT_CONTRACT_ID` | Yes | Deployed Soroban `orbit-escrow` contract ID (`C...`) |
+| `NEXT_PUBLIC_XLM_SAC` | Yes | Stellar Asset Contract address for native XLM on Testnet |
+| `NEXT_PUBLIC_ORACLE_PROVIDER` | Yes | Registered BTC oracle provider Stellar address (`G...`) |
+| `NEXT_PUBLIC_WEATHER_PROVIDER` | Yes | Registered Istanbul weather provider address (`G...`) |
+| `NEXT_PUBLIC_CUSTOM_PROVIDER` | Yes | Registered Custom HTTPS JSON sandbox provider address (`G...`) |
+| `ORBIT_ADMIN_SECRET` | Yes | Testnet admin/provider keypair secret for demo controls & registrations *(never commit)* |
+| `ORBIT_AGENT_SECRET` | Yes | Testnet demo agent keypair secret for 1-click walkthroughs *(never commit)* |
+| `ORBIT_PQ_SEED_HEX` | Yes | 64-hex-char deterministic seed for `ML-DSA-44` verifier keypair *(never commit)* |
+| `STELLAR_RPC_URL` | Optional | Server-side Soroban RPC endpoint (defaults to Stellar Testnet RPC) |
+| `NEXT_PUBLIC_STELLAR_RPC_URL` | Optional | Browser-side Soroban RPC endpoint for Freighter simulation |
+| `NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE` | Optional | Network passphrase (defaults to Testnet) |
+| `ORBIT_ADMIN_API_TOKEN` | Optional | Bearer token to unlock raw `set_budget` / `set_paused` admin calls (returns HTTP `403` when unset) |
+
+Additional machine-readable runbook & full API/MCP reference: [AGENTS.md](AGENTS.md).
+
+## Honest notes (What is live vs. demo/simulated)
+- **100% real on-chain execution & live data:** Every escrow (`lock`, `lock_sponsored`, `settle`, `reclaim`), `CAP-0087` `ML-DSA-44` signature verification, 2× bond slash, and control call executes on **Stellar Testnet (Protocol 30)** with real verifiable TX hashes. Market prices (5 live exchanges), Istanbul weather (3 live agencies), and Custom API calls fetch real live HTTPS data. Zero mocked transactions.
+- **Intentional demo fault triggers (`slow`, `drift`, `forge`):** The dashboard's fault-injection scenarios deliberately inject latency, quorum drift, or a 1-bit signature flip so judges can trigger and verify real on-chain slashing and real Soroban `Error(Crypto, InvalidInput)` rejection on demand.
+- **1-click demo wallet vs. non-custodial Freighter:** A pre-funded Friendbot Testnet demo wallet (`ORBIT_AGENT_SECRET`, also backing `X-PAYMENT: demo`) is provided so anyone can test without wallet setup. Full non-custodial client signing is live via **Connect Freighter** (`/api/wallet/prepare-lock` → Freighter sign → `/api/wallet/complete`).
+- **Demo video version note:** The walkthrough video (`https://youtu.be/EY3VvwhhJIc`) was filmed on **v2.1** (`CAJJNXTT...OLA2`) right before the **v2.2** security-hardening redeploy (`CCHMM3...3UWK`). All UI flows are identical; v2.2 adds findings `A-11`..`A-15`, Freighter v17 XDR guard, and socket-pinned SSRF protection.
+- **Testnet & production roadmap:** Currently deployed on Stellar Testnet (Friendbot XLM) with a single rotatable `ML-DSA-44` verifier key (versioned `rotate_pq_key` preserves in-flight escrows) and an in-memory per-instance API rate limiter. Production Mainnet deployment would upgrade the verifier to an M-of-N threshold signing committee, place admin behind an offline multisig, and back rate limits with Redis.
