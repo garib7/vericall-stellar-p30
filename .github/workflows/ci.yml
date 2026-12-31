@@ -26,6 +26,9 @@ jobs:
         run: cargo test
       - name: Verify #![no_std] WASM release build
         working-directory: contracts/orbit-escrow
+        env:
+          # soroban-sdk v30 build.rs checks this version marker when stellar-cli is not installed
+          STELLAR_CLI_VERSION: "30.0.1"
         run: cargo build --target wasm32v1-none --release
 
   packages-and-web:
