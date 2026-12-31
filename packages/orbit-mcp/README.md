@@ -1,6 +1,6 @@
 # @orbit-escrow/mcp
 
-Zero-dependency standalone-safe stdio **Model Context Protocol (MCP)** server for **Orbit Escrow v2.1** on Stellar Protocol 30.
+Zero-dependency standalone-safe stdio **Model Context Protocol (MCP)** server for **Orbit Escrow v2.3** on Stellar Protocol 30.
 
 Gives AI agents (Claude Desktop, Cursor, Antigravity, or any MCP client) 6 tools:
 - `orbit_discover` — Read `/.well-known/x402` manifest
@@ -29,5 +29,5 @@ Gives AI agents (Claude Desktop, Cursor, Antigravity, or any MCP client) 6 tools
 ## Tests
 
 ```bash
-npm test
+cd packages/orbit-mcp && npm test
 ```

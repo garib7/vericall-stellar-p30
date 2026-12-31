@@ -80,33 +80,26 @@ export function isPrivateIp(rawIp: string): boolean {
 
   const isZeroPrefix = (n: number) => g.slice(0, n).every((x) => x === 0);
 
-  // Unspecified :: and loopback ::1
   if (isZeroPrefix(7) && (g[7] === 0 || g[7] === 1)) return true;
 
-  // IPv4-mapped ::ffff:0:0/96
   if (isZeroPrefix(5) && g[5] === 0xffff) {
     const v4 = [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff];
     return isPrivateIpv4Parts(v4);
   }
 
-  // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
   if (isZeroPrefix(4) && g[4] === 0xffff && g[5] === 0) {
     const v4 = [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff];
     return isPrivateIpv4Parts(v4);
   }
 
-  // IPv4-compatible ::/96 (deprecated)
   if (isZeroPrefix(6)) return true;
 
-  // Discard-Only 100::/64 (RFC 6666)
   if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
 
-  // NAT64 well-known 64:ff9b::/96 & local-use 64:ff9b:1::/48 (RFC 8215)
   if (g[0] === 0x0064 && g[1] === 0xff9b && (g[2] === 1 || (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0))) {
     return true;
   }
 
-  // Teredo 2001::/32 (embeds IPv4), Benchmarking 2001:2::/48, ORCHID 2001:10::/28 & 2001:20::/28, Documentation 2001:db8::/32
   if (g[0] === 0x2001) {
     if (g[1] === 0x0000) return true;
     if (g[1] === 0x0002 && g[2] === 0x0000) return true;
@@ -114,16 +107,9 @@ export function isPrivateIp(rawIp: string): boolean {
     if (g[1] === 0x0db8) return true;
   }
 
-  // 6to4 2002::/16 (embeds IPv4)
   if (g[0] === 0x2002) return true;
-
-  // Unique Local fc00::/7
   if ((g[0] & 0xfe00) === 0xfc00) return true;
-
-  // Link-local fe80::/10 and deprecated site-local fec0::/10
   if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
-
-  // Multicast ff00::/8
   if ((g[0] & 0xff00) === 0xff00) return true;
 
   return false;
@@ -146,7 +132,6 @@ export async function assertSafeHttpsUrl(
   if (u.username || u.password) throw new Error("Credentials in URL are not allowed");
   if (u.port && u.port !== "443") throw new Error("Only standard HTTPS port 443 is allowed");
 
-  // Strip IPv6 brackets AND trailing dots (blocks localhost., metadata.google.internal.)
   const bareHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (!bareHost) throw new Error("Invalid hostname");
   if (bareHost === "localhost" || BLOCKED_HOST_SUFFIXES.some((s) => bareHost.endsWith(s))) {
@@ -181,69 +166,62 @@ export function getDotField(obj: Record<string, unknown>, path: string): unknown
   return cur;
 }
 
-/** Stream-read a Fetch Response up to `maxBytes` and abort immediately if exceeded (prevents OOM). */
-export async function readTextWithLimit(res: Response, maxBytes = DEFAULT_MAX_BYTES): Promise<string> {
-  if (!res.body) {
-    const txt = await res.text();
-    if (Buffer.byteLength(txt, "utf8") > maxBytes) {
-      throw new Error(`Response exceeded ${maxBytes} bytes limit`);
-    }
-    return txt;
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel("response_too_large").catch(() => {});
-      throw new Error(`Response exceeded ${maxBytes} bytes limit`);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
-}
-
 /**
  * Socket-pinned HTTPS GET (eliminates DNS-rebinding TOCTOU between assertSafeHttpsUrl and TCP connect).
- * Preserves original hostname for TLS SNI + certificate validation, refuses redirects, enforces
- * timeout and streaming byte limit.
+ * Enforces TLS SNI + cert validation, refuses redirects, caps response bytes, AND enforces a strict
+ * wall-clock timeout (blocks Slowloris trickle attacks that reset socket idle timers).
  */
 export async function pinnedHttpsGet(
   target: URL,
   pinnedIp: string,
-  opts: { timeoutMs?: number; maxBytes?: number; headers?: Record<string, string> } = {}
+  opts: {
+    timeoutMs?: number;
+    maxBytes?: number;
+    headers?: Record<string, string>;
+    port?: number;
+    rejectUnauthorized?: boolean;
+  } = {}
 ): Promise<{ status: number; contentType: string; text: string }> {
   const family = net.isIPv6(pinnedIp) ? 6 : 4;
   const timeoutMs = opts.timeoutMs ?? 4500;
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
+  const port = opts.port ?? 443;
   const sniHost = target.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeReq: ReturnType<typeof https.request> | null = null;
+
     const done = (err: Error | null, res?: { status: number; contentType: string; text: string }) => {
       if (settled) return;
       settled = true;
+      if (hardTimer) {
+        clearTimeout(hardTimer);
+        hardTimer = null;
+      }
       if (err) reject(err);
       else resolve(res!);
     };
+
+    hardTimer = setTimeout(() => {
+      if (activeReq) activeReq.destroy();
+      done(new Error(`Upstream exceeded wall-clock timeout of ${timeoutMs} ms`));
+    }, timeoutMs);
 
     const req = https.request(
       {
         protocol: "https:",
         hostname: sniHost,
-        port: 443,
+        port,
         path: `${target.pathname}${target.search}`,
         method: "GET",
         servername: net.isIP(sniHost) ? undefined : sniHost,
-        rejectUnauthorized: true,
+        rejectUnauthorized: opts.rejectUnauthorized ?? true,
         headers: {
           Host: sniHost,
           Accept: "application/json",
-          "User-Agent": "orbit-escrow-gateway/2.2",
+          "User-Agent": "orbit-escrow-gateway/2.3",
           ...(opts.headers || {}),
         },
         lookup: (_hostname, lookupOpts, cb) => {
@@ -290,6 +268,7 @@ export async function pinnedHttpsGet(
         res.on("error", (err) => done(err));
       }
     );
+    activeReq = req;
 
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error(`Upstream timed out after ${timeoutMs} ms`));

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { Keypair } from "@stellar/stellar-sdk";
 import { explainContractError, explorerTx, invoke, ledgerNow, read, sc, xlmBalance } from "@/lib/chain";
-import { checkRateLimit, requireJsonContentType } from "@/lib/http";
+import { checkRateLimit, parseJsonBody, requireJsonContentType } from "@/lib/http";
 import { attestationMessage, hex, sha256, signAttestation } from "@/lib/pq";
 import { oracleProvider, weatherProvider } from "@/lib/providers";
 
@@ -28,11 +28,11 @@ export async function POST(req: Request) {
   const rlErr = checkRateLimit(req, "run", 20, 60_000);
   if (rlErr) return rlErr;
 
-  const body = await req.json().catch(() => ({}));
+  const body = await parseJsonBody(req);
   if (body.provider !== "oracle" && body.provider !== "weather") {
     return NextResponse.json({ error: "provider must be 'oracle' or 'weather'." }, { status: 400 });
   }
-  const rawFault = body.fault ?? "none";
+  const rawFault = typeof body.fault === "string" ? body.fault : "none";
   if (!["none", "slow", "drift", "forge"].includes(rawFault)) {
     return NextResponse.json({ error: "fault must be one of none, slow, drift, forge." }, { status: 400 });
   }
@@ -53,8 +53,8 @@ export async function POST(req: Request) {
     const nonce = crypto.randomBytes(16).toString("hex");
     const requestHash = sha256(JSON.stringify({ name, fault, ts: Date.now(), nonce }));
 
-    // 1. Lock funds with v2.2 max_price + max_latency_ms slippage guards & bounded timeout (12..=360)
-    const timeout = fault === "forge" ? 12 : 120;
+    // v2.3 dynamic min_timeout: 12 + ceil(max_latency_ms / 4000) -> 13 (oracle 3.5s) / 14 (weather 5s)
+    const timeout = fault === "forge" ? 14 : 120;
     const { price: maxPrice, sla: maxLatencyMs, slowSleepMs } = PARAMS[name];
     const lock = await invoke(agent, "lock", [
       sc.addr(agent.publicKey()),
@@ -67,10 +67,10 @@ export async function POST(req: Request) {
     const id = BigInt(lock.value as bigint);
     steps.push({ step: `Escrow #${id} locked`, tx: lock.hash, url: explorerTx(lock.hash) });
 
-    // 2. Call the provider and measure latency
+    // Bypass cache so SLA latency measurements reflect real upstream response time
     const t0 = performance.now();
-    if (fault === "slow") await sleep(slowSleepMs); // stalls past provider's SLA
-    const data = name === "oracle" ? await oracleProvider() : await weatherProvider(fault === "drift" ? 18 : 0);
+    if (fault === "slow") await sleep(slowSleepMs);
+    const data = name === "oracle" ? await oracleProvider(true) : await weatherProvider(fault === "drift" ? 18 : 0, true);
     const latencyMs = Math.round(performance.now() - t0);
     const ok = data.quality_ok;
     const responseHash = sha256(JSON.stringify(data));
@@ -79,16 +79,14 @@ export async function POST(req: Request) {
       detail: `${latencyMs} ms · ${data.sources_ok}/${data.readings.length} sources · ${data.quality_note}`,
     });
 
-    // 3. Verifier signs the outcome with ML-DSA-44
     const msg = attestationMessage({ id, requestHash, responseHash, latencyMs, ok });
     const sig = signAttestation(msg);
-    if (fault === "forge") sig[14] ^= 1; // flip ONE bit
+    if (fault === "forge") sig[14] ^= 1;
     steps.push({
       step: `ML-DSA-44 signature (${sig.length} B)${fault === "forge" ? " — 1 bit flipped" : ""}`,
       detail: hex(sig).slice(0, 48) + "…",
     });
 
-    // 4. Settle on-chain
     let settleError: string | null = null;
     let settleTx: string | null = null;
     let state = "Open";
@@ -103,6 +101,16 @@ export async function POST(req: Request) {
       settleTx = st.hash;
       state = ["Open", "Released", "Refunded", "Reclaimed"][Number(st.value)] ?? String(st.value);
       steps.push({ step: `Settled on-chain → ${state}`, tx: st.hash, url: explorerTx(st.hash) });
+
+      // v2.3 pull-over-push: auto-crank claim(agent) for seamless single-click refund UX
+      if (state === "Refunded") {
+        try {
+          const cl = await invoke(agent, "claim", [sc.addr(agent.publicKey())]);
+          steps.push({ step: "Refund + 2x slash claimed to wallet", tx: cl.hash, url: explorerTx(cl.hash) });
+        } catch (ce) {
+          steps.push({ step: "Refund credited to on-chain Claimable", detail: (ce as Error).message.slice(0, 140) });
+        }
+      }
     } catch (e) {
       settleError = explainContractError((e as Error).message.slice(0, 400));
       steps.push({ step: "Contract REJECTED the settlement", detail: settleError });
@@ -116,6 +124,7 @@ export async function POST(req: Request) {
       provider: name,
       ok,
       latencyMs,
+      maxLatencyMs,
       state,
       rejected: settleError !== null,
       lockTx: lock.hash,
@@ -127,6 +136,6 @@ export async function POST(req: Request) {
       ledger: await ledgerNow(),
     });
   } catch (e) {
-    return NextResponse.json({ error: explainContractError((e as Error).message), steps }, { status: 500 });
+    return NextResponse.json({ error: explainContractError((e as Error).message.slice(0, 400)), steps }, { status: 500 });
   }
 }

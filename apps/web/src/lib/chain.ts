@@ -153,7 +153,7 @@ export async function xlmBalance(account: string): Promise<bigint> {
   return BigInt(v as bigint);
 }
 
-/** Map all Soroban Orbit Escrow contract error codes (#2..#16) & crypto traps to clear human descriptions. */
+/** Map all Soroban Orbit Escrow contract error codes (#2..#18) & crypto traps to clear human descriptions. */
 export function explainContractError(raw: string): string {
   if (raw.includes("Error(Contract, #2)")) return "NotInit (#2): contract is not initialized.";
   if (raw.includes("Error(Contract, #3)")) return "UnknownProvider (#3): provider is not registered.";
@@ -163,13 +163,15 @@ export function explainContractError(raw: string): string {
   if (raw.includes("Error(Contract, #7)")) return "Expired (#7): escrow expired before settlement.";
   if (raw.includes("Error(Contract, #8)")) return "BadParams (#8): invalid call parameters or timeout bounds.";
   if (raw.includes("Error(Contract, #9)")) return "BudgetExceeded (#9): call price exceeds payer SpendGuard cap.";
-  if (raw.includes("Error(Contract, #10)")) return "Paused (#10): provider is halted by the admin kill-switch.";
-  if (raw.includes("Error(Contract, #11)")) return "BondTooLow (#11): provider unencumbered bond cannot cover 2x SLA slash.";
-  if (raw.includes("Error(Contract, #12)")) return "PriceSlippage (#12): provider price exceeds caller max_price guard.";
+  if (raw.includes("Error(Contract, #10)")) return "Paused (#10): provider is halted by kill-switch or self-pause.";
+  if (raw.includes("Error(Contract, #11)")) return "BondTooLow (#11): provider unencumbered bond cannot cover 2x SLA slash (or 50% sponsored cap).";
+  if (raw.includes("Error(Contract, #12)")) return "PriceSlippage (#12): provider price exceeds caller or admin max_price guard.";
   if (raw.includes("Error(Contract, #13)")) return "PromoExhausted (#13): sponsored free-trial pool is empty.";
   if (raw.includes("Error(Contract, #14)")) return "PromoLimitReached (#14): this wallet has used its free-trial quota.";
   if (raw.includes("Error(Contract, #15)")) return "Unauthorized (#15): caller is not authorized for this operation.";
-  if (raw.includes("Error(Contract, #16)")) return "SlaSlippage (#16): provider max_latency_ms exceeds caller SLA guard.";
+  if (raw.includes("Error(Contract, #16)")) return "SlaSlippage (#16): provider max_latency_ms exceeds caller or admin SLA guard.";
+  if (raw.includes("Error(Contract, #17)")) return "PqKeyRevoked (#17): post-quantum verifier key version was revoked.";
+  if (raw.includes("Error(Contract, #18)")) return "SponsoredDisabled (#18): provider has disabled sponsored free trials.";
   if (raw.includes("Error(Crypto, InvalidInput)")) return "ML-DSA-44 verification failed on-chain (Error(Crypto, InvalidInput)).";
   return raw;
 }

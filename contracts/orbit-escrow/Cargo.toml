@@ -1,6 +1,6 @@
 [package]
 name = "orbit-escrow"
-version = "0.1.0"
+version = "2.3.0"
 edition = "2021"
 license = "MIT"
 description = "SLA-bonded pay-per-call escrow with ML-DSA-44 post-quantum settlement for Stellar Protocol 30"

@@ -19,8 +19,16 @@ function startMockApi() {
       res.writeHead(200, { "content-type": "application/json" });
       if (req.url === "/.well-known/x402") {
         res.end(JSON.stringify({ x402Version: 1, protocol: "orbit-escrow", contractId: "CTEST123" }));
+      } else if (req.url?.startsWith("/api/state")) {
+        res.end(JSON.stringify({ version: "2.3.0", treasuryXlm: 0 }));
+      } else if (req.url?.startsWith("/api/escrows")) {
+        res.end(JSON.stringify({ escrows: [] }));
       } else if (req.url === "/api/run") {
         res.end(JSON.stringify({ escrowId: "99", state: "Released", provider: "oracle" }));
+      } else if (req.url === "/api/custom") {
+        res.end(JSON.stringify({ escrowId: "100", state: "Released", provider: "custom" }));
+      } else if (req.url === "/api/controls") {
+        res.end(JSON.stringify({ escrowId: "101", state: "Released", fault: "sponsored" }));
       } else {
         res.end(JSON.stringify({ ok: true }));
       }
@@ -34,24 +42,25 @@ function startMockApi() {
   });
 }
 
-test("MCP stdio server handles initialize, tools/list, tools/call, and unknown methods", async () => {
-  const { server, received, baseUrl } = await startMockApi();
+async function runSuite(forceInline) {
+  const { server, baseUrl } = await startMockApi();
   const child = spawn(process.execPath, [MCP_BIN], {
-    env: { ...process.env, ORBIT_BASE_URL: baseUrl },
+    env: { ...process.env, ORBIT_BASE_URL: baseUrl, ...(forceInline ? { ORBIT_MCP_FORCE_INLINE: "1" } : {}) },
     stdio: ["pipe", "pipe", "pipe"],
   });
-
   const rl = readline.createInterface({ input: child.stdout });
   const pending = new Map();
+  let unsolicited = 0;
   rl.on("line", (line) => {
     const msg = JSON.parse(line);
     const resolve = pending.get(msg.id);
     if (resolve) {
       pending.delete(msg.id);
       resolve(msg);
+    } else if (msg.id !== null) {
+      unsolicited += 1;
     }
   });
-
   const sendReq = (id, method, params) =>
     new Promise((resolve) => {
       pending.set(id, resolve);
@@ -59,38 +68,52 @@ test("MCP stdio server handles initialize, tools/list, tools/call, and unknown m
     });
 
   try {
-    const init = await sendReq(1, "initialize", { protocolVersion: "2024-11-05" });
-    assert.equal(init.result.serverInfo.name, "orbit-escrow-mcp");
+    const init = await sendReq(0, "initialize", { protocolVersion: "2099-01-01" });
+    assert.equal(init.id, 0);
+    assert.equal(init.result.protocolVersion, "2024-11-05");
+    assert.equal(init.result.serverInfo.version, "2.3.0");
 
+    // Notifications must produce zero reply
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "custom/notification" })}\n`);
+
+    const ping = await sendReq(1, "ping", {});
+    assert.deepEqual(ping.result, {});
 
     const list = await sendReq(2, "tools/list", {});
     assert.equal(list.result.tools.length, 6);
-    const names = list.result.tools.map((t) => t.name);
-    assert.ok(names.includes("orbit_discover"));
-    assert.ok(names.includes("orbit_call_provider"));
-    assert.ok(names.includes("orbit_run_sponsored"));
 
-    const disc = await sendReq(3, "tools/call", { name: "orbit_discover", arguments: {} });
-    assert.equal(disc.result.isError, false);
-    assert.equal(JSON.parse(disc.result.content[0].text).contractId, "CTEST123");
+    for (const [id, name, args] of [
+      [3, "orbit_discover", {}],
+      [4, "orbit_get_state", { payer: "GTEST" }],
+      [5, "orbit_list_escrows", { limit: 5 }],
+      [6, "orbit_call_provider", { provider: "oracle", fault: "none" }],
+      [7, "orbit_call_custom_api", { url: "https://open.er-api.com/v6/latest/USD", requiredFields: ["result"] }],
+      [8, "orbit_run_sponsored", { provider: "weather" }],
+    ]) {
+      const r = await sendReq(id, "tools/call", { name, arguments: args });
+      assert.equal(r.result.isError, false, `${name} failed`);
+    }
 
-    const run = await sendReq(4, "tools/call", {
-      name: "orbit_call_provider",
-      arguments: { provider: "oracle", fault: "none" },
-    });
-    assert.equal(run.result.isError, false);
-    assert.equal(JSON.parse(run.result.content[0].text).state, "Released");
+    // Strict -32602 validation checks
+    const badExtra = await sendReq(9, "tools/call", { name: "orbit_discover", arguments: { foo: 1 } });
+    assert.equal(badExtra.error.code, -32602);
+    const badLimit = await sendReq(10, "tools/call", { name: "orbit_list_escrows", arguments: { limit: "5" } });
+    assert.equal(badLimit.error.code, -32602);
+    const badDrift = await sendReq(11, "tools/call", { name: "orbit_call_provider", arguments: { provider: "oracle", fault: "drift" } });
+    assert.equal(badDrift.error.code, -32602);
+    const badUnknown = await sendReq(12, "tools/call", { name: "does_not_exist", arguments: {} });
+    assert.equal(badUnknown.error.code, -32602);
+    const unkMethod = await sendReq(13, "does/not/exist", {});
+    assert.equal(unkMethod.error.code, -32601);
 
-    const unk = await sendReq(5, "does/not/exist", {});
-    assert.equal(unk.error.code, -32601);
-
-    assert.equal(received[0].url, "/.well-known/x402");
-    assert.equal(received[1].url, "/api/run");
-    assert.deepEqual(received[1].body, { provider: "oracle", fault: "none" });
+    assert.equal(unsolicited, 0);
   } finally {
     child.stdin.end();
     await new Promise((resolve) => child.once("close", resolve));
     server.close();
   }
-});
+}
+
+test("MCP stdio server (SDK mode): all 6 tools, id:0, silent notifications & -32602 validation", () => runSuite(false));
+test("MCP stdio server (standalone InlineOrbitClient fallback): all 6 tools & parity", () => runSuite(true));

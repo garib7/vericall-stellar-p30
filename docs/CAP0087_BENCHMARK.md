@@ -1,18 +1,22 @@
 # Stellar Protocol 30 — CAP-0087 `ML-DSA-44` Benchmark
 
-Measured directly via Soroban RPC + `stellar xdr decode` against live Testnet v2.2 contract `CCHMM3IUVZKQUHKM5KPRT4P7KOAIFZEHUNTNNWOCJMHAIJHZWDPC3UWK` on **2026-12-31**.
+Measured in-process via Soroban RPC envelope XDR against live Testnet v2.3 contract `CBMTTEJABHPUVEDRI2XV6QPERZUSJJM24CAUWIDZ3A35FRNIUAB3O3UT` on **2026-12-31**.
 
-- **Contract:** [CCHMM3IUVZKQUHKM5KPRT4P7KOAIFZEHUNTNNWOCJMHAIJHZWDPC3UWK](https://stellar.expert/explorer/testnet/contract/CCHMM3IUVZKQUHKM5KPRT4P7KOAIFZEHUNTNNWOCJMHAIJHZWDPC3UWK)
-- **Benchmark Lock TX:** [`378d2b494a8c5786…`](https://stellar.expert/explorer/testnet/tx/378d2b494a8c57865f5cefbc0dd68e5650c6909841bc385dc5b2bf6d27d72afa)
-- **Benchmark Settle TX (Escrow #1):** [`f5f22220a2bc3be9…`](https://stellar.expert/explorer/testnet/tx/f5f22220a2bc3be9fe80e1e5fb41789d943b1be4c75e974f6348653c42dbd929)
+- **Contract:** [CBMTTEJABHPUVEDRI2XV6QPERZUSJJM24CAUWIDZ3A35FRNIUAB3O3UT](https://stellar.expert/explorer/testnet/contract/CBMTTEJABHPUVEDRI2XV6QPERZUSJJM24CAUWIDZ3A35FRNIUAB3O3UT)
+- **Benchmark Lock TX:** [`e6916d3249c4368b…`](https://stellar.expert/explorer/testnet/tx/e6916d3249c4368b76af23499545d093ace2f198cecff560eac5062d0814cde5)
+- **Benchmark Settle TX (Escrow #1):** [`f87ae7235586402f…`](https://stellar.expert/explorer/testnet/tx/f87ae7235586402ffc2c9731f677b3b6614ca5882afb722d3a20b651d8973661)
 - **Cryptographic Primitive:** NIST FIPS 204 `ML-DSA-44` (1,312 B public key, 2,420 B signature, `orbit-v2` context)
 - **Soroban Tx CPU Budget Reference:** `100,000,000` instructions
 
-| Entrypoint | CPU Instructions | % of 100M Budget | Read Bytes | Write Bytes | Resource Fee |
-|---|---:|---:|---:|---:|---:|
-| `lock()` | `1,359,720` | 1.36% | `144` | `4,256` | `153,575` stroops (0.01536 XLM) |
-| `lock_sponsored()` | `1,460,453` | 1.46% | `0` | `4,632` | `424,689` stroops (0.04247 XLM) |
-| `settle()` | `3,044,640` | 3.04% | `144` | `1,228` | `20,691` stroops (0.00207 XLM) |
+| Entrypoint | Measurement | CPU Instructions | % of 100M Budget | Read Bytes | Write Bytes | Resource Fee |
+|---|---|---:|---:|---:|---:|---:|
+| `lock()` | RPC simulation | `1,372,922` | 1.37% | `144` | `1,664` | `155,941` stroops (0.01559 XLM) |
+| `lock_sponsored()` | RPC simulation | `1,496,185` | 1.50% | `0` | `2,084` | `422,992` stroops (0.04230 XLM) |
+| `settle()` | Confirmed on-chain TX | `3,096,463` | 3.10% | `144` | `1,340` | `21,066` stroops (0.00211 XLM) |
 
-## Key Takeaway
-Native host-function verification (`env.crypto().ml_dsa_44_verify`) via Stellar Protocol 30 **CAP-0087** executes a full post-quantum escrow settlement (versioned key lookup + ML-DSA-44 signature verification + snapshotted SLA check + bond encumbrance release + SAC token transfer + 30-day core TTL bumps) using only **3.04%** of a single transaction's CPU budget for **0.00207 XLM** in resource fee. Pure-WASM lattice verification inside a smart contract would typically exceed Soroban's instruction limit.
+## Key Takeaway & Methodology
+- `lock()` and `lock_sponsored()` figures come from `prepareTransaction()` RPC simulation; `settle()` comes from the confirmed on-chain TX envelope.
+- `lock_sponsored()` carries a higher one-time resource fee because it initializes new persistent ledger entries (`Escrow`, `PromoSplit`, `PromoUsed`), whereas `settle()` updates existing entries.
+- Native host-function verification (`env.crypto().ml_dsa_44_verify`) via **CAP-0087** executes a full post-quantum escrow settlement (persistent key lookup + ML-DSA-44 verification + snapshotted SLA check + encumbrance release + SAC transfer + 30-day core TTL bumps) in only **3.10%** of a single transaction's CPU budget for **0.00211 XLM** in resource fee.
+
+Reproduce: `node scripts/benchmark-cap0087.mjs` (after `node scripts/deploy-testnet.mjs`).

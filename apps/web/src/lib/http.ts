@@ -24,6 +24,20 @@ export function parseStrictPositiveU64(raw: unknown): bigint | null {
   return n;
 }
 
+/** Extract client IP safely: prefer platform-trusted `x-vercel-forwarded-for`, `x-real-ip`, or rightmost XFF hop. */
+export function extractClientIp(req: Request): string {
+  const vercelFwd = (req.headers.get("x-vercel-forwarded-for") || "").split(",")[0]?.trim();
+  if (vercelFwd) return vercelFwd;
+  const realIp = (req.headers.get("x-real-ip") || "").trim();
+  if (realIp) return realIp;
+  const xffParts = (req.headers.get("x-forwarded-for") || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (xffParts.length > 0) return xffParts[xffParts.length - 1];
+  return "local";
+}
+
 const buckets = new Map<string, number[]>();
 
 /**
@@ -34,14 +48,13 @@ export function checkRateLimit(
   req: Request,
   scope: string,
   maxRequests: number,
-  windowMs = 60_000
+  windowMs = 60_000,
+  extraHeaders?: Record<string, string>
 ): NextResponse | null {
   const now = Date.now();
-  const fwd = (req.headers.get("x-forwarded-for") || "").split(",")[0]?.trim();
-  const ip = fwd || req.headers.get("x-real-ip")?.trim() || "local";
+  const ip = extractClientIp(req);
   const key = `${scope}:${ip}`;
 
-  // Prune map opportunistically to bound memory
   if (buckets.size > 1000) {
     for (const [k, ts] of buckets.entries()) {
       const fresh = ts.filter((t) => now - t < windowMs);
@@ -55,10 +68,22 @@ export function checkRateLimit(
     const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - hits[0])) / 1000));
     return NextResponse.json(
       { error: `Rate limit exceeded for ${scope}. Retry in ${retryAfterSec}s.` },
-      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+      { status: 429, headers: { "Retry-After": String(retryAfterSec), ...(extraHeaders || {}) } }
     );
   }
   hits.push(now);
   buckets.set(key, hits);
   return null;
+}
+
+/** Read and parse a JSON request body capped at `maxBytes` (default 64 KB). */
+export async function parseJsonBody(req: Request, maxBytes = 64 * 1024): Promise<Record<string, unknown>> {
+  const text = await req.text().catch(() => "");
+  if (!text || Buffer.byteLength(text, "utf8") > maxBytes) return {};
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }

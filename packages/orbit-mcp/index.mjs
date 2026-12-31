@@ -1,15 +1,26 @@
 #!/usr/bin/env node
 /**
- * Standalone-safe stdio JSON-RPC 2.0 MCP server for Orbit Escrow v2.2.
- * Uses @orbit-escrow/sdk when inside the monorepo, with a zero-dependency inline fallback
- * so it also runs cleanly outside the repo tree.
+ * Hardened standalone-safe stdio JSON-RPC 2.0 MCP server for Orbit Escrow v2.3.
+ * - Bounded 1 MiB stdin frame reader (prevents unbounded readline memory DoS)
+ * - Clean stdout EPIPE handling
+ * - MAX_CONCURRENT applies only to tools/call (never starves ping / initialize / tools/list)
+ * - Strict JSON-RPC 2.0 compliance (silent on notifications, -32602 on bad params, additionalProperties)
+ * - Falls back to InlineOrbitClient ONLY on ERR_MODULE_NOT_FOUND
  */
-import readline from "node:readline";
-
 const DEFAULT_BASE_URL = "https://orbit-escrow-stellar.vercel.app";
 const VALID_PROVIDERS = new Set(["oracle", "weather"]);
 const VALID_FAULTS = new Set(["none", "slow", "drift", "forge"]);
+const SUPPORTED_PROTOCOLS = new Set(["2024-11-05"]);
 const MAX_CONCURRENT = 4;
+const MAX_LINE_BYTES = 1024 * 1024; // 1 MiB hard cap
+
+function normalizeFields(requiredFields) {
+  if (requiredFields == null) return [];
+  if (Array.isArray(requiredFields)) {
+    return requiredFields.map((x) => String(x).trim()).filter(Boolean);
+  }
+  return String(requiredFields).split(",").map((x) => x.trim()).filter(Boolean);
+}
 
 class InlineOrbitClient {
   constructor(baseUrl, timeoutMs = 60000) {
@@ -21,7 +32,8 @@ class InlineOrbitClient {
       this.timeoutMs > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
         ? AbortSignal.timeout(this.timeoutMs)
         : undefined;
-    const res = await fetch(`${this.baseUrl}${path}`, { ...init, ...(signal ? { signal } : {}) });
+    const headers = { Accept: "application/json", ...(init.headers || {}) };
+    const res = await fetch(`${this.baseUrl}${path}`, { ...init, headers, ...(signal ? { signal } : {}) });
     const text = await res.text();
     let data = null;
     if (text) {
@@ -31,11 +43,20 @@ class InlineOrbitClient {
         data = { raw: text };
       }
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${data?.error || res.statusText}`);
+    if (!res.ok) {
+      const msg = data?.error || res.statusText || `Request failed with status ${res.status}`;
+      const err = new Error(`HTTP ${res.status}: ${msg}`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
     return data;
   }
   discover() { return this._req("/.well-known/x402"); }
-  getState() { return this._req("/api/state"); }
+  getState(payer = "") {
+    const q = payer ? `?payer=${encodeURIComponent(payer)}` : "";
+    return this._req(`/api/state${q}`);
+  }
   getEscrows(limit = 10) {
     const n = Number(limit);
     const safeLimit = Number.isFinite(n) ? Math.max(1, Math.min(20, Math.trunc(n))) : 10;
@@ -49,13 +70,10 @@ class InlineOrbitClient {
     });
   }
   callCustomApi(url, requiredFields = []) {
-    const fields = Array.isArray(requiredFields)
-      ? requiredFields.map((x) => String(x).trim()).filter(Boolean)
-      : String(requiredFields).split(",").map((x) => x.trim()).filter(Boolean);
     return this._req("/api/custom", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, requiredFields: fields }),
+      body: JSON.stringify({ url, requiredFields: normalizeFields(requiredFields) }),
     });
   }
   runSponsored(provider) {
@@ -69,11 +87,17 @@ class InlineOrbitClient {
 
 async function createClient() {
   const baseUrl = process.env.ORBIT_BASE_URL || DEFAULT_BASE_URL;
+  if (process.env.ORBIT_MCP_FORCE_INLINE === "1") {
+    return new InlineOrbitClient(baseUrl);
+  }
   try {
     const mod = await import("../orbit-sdk/index.mjs");
     return new mod.OrbitClient({ baseUrl });
-  } catch {
-    return new InlineOrbitClient(baseUrl);
+  } catch (err) {
+    if (err?.code === "ERR_MODULE_NOT_FOUND") {
+      return new InlineOrbitClient(baseUrl);
+    }
+    throw err;
   }
 }
 
@@ -83,24 +107,26 @@ const TOOLS = [
   {
     name: "orbit_discover",
     description:
-      "Fetch the machine-readable x402 discovery manifest (contract ID, Protocol 30 ML-DSA-44 scheme, accepts[], provider pricing, SLA bounds, promo pools, and endpoints).",
+      "Fetch the machine-readable x402 discovery manifest (contract ID, Protocol 30 ML-DSA-44 scheme, accepts[], provider pricing, SLA bounds, promo pools, treasury, and endpoints).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "orbit_get_state",
     description:
-      "Read live Orbit Escrow protocol state from Stellar Testnet (latest ledger, next escrow ID, agent balance/budget, provider bond/encumbered/served/breached/paused stats).",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "Read live Orbit Escrow protocol state from Stellar Testnet (latest ledger, treasury, claimable, agent balance/budget, provider stats).",
+    inputSchema: {
+      type: "object",
+      properties: { payer: { type: "string" } },
+      additionalProperties: false,
+    },
   },
   {
     name: "orbit_list_escrows",
     description:
-      "List recent on-chain escrows from the Soroban contract audit trail (payer, provider, amount, slashed bond, state, sponsored flag, request hash).",
+      "List recent on-chain escrows from the Soroban contract audit trail.",
     inputSchema: {
       type: "object",
-      properties: {
-        limit: { type: "integer", minimum: 1, maximum: 20, default: 10 },
-      },
+      properties: { limit: { type: "integer", minimum: 1, maximum: 20, default: 10 } },
       additionalProperties: false,
     },
   },
@@ -138,16 +164,21 @@ const TOOLS = [
       "Execute a free-trial escrow call funded by the provider's sponsor-isolated anti-Sybil promo pool (0 XLM call fee from the caller).",
     inputSchema: {
       type: "object",
-      properties: {
-        provider: { type: "string", enum: ["oracle", "weather"] },
-      },
+      properties: { provider: { type: "string", enum: ["oracle", "weather"] } },
       required: ["provider"],
       additionalProperties: false,
     },
   },
 ];
 
+const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+
+process.stdout.on("error", (err) => {
+  if (err?.code === "EPIPE") process.exit(0);
+});
+
 function send(obj) {
+  if (process.stdout.writableEnded || process.stdout.destroyed) return;
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
@@ -155,73 +186,106 @@ function sendError(id, code, message) {
   send({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
 }
 
+function assertAllowedKeys(args, allowed) {
+  for (const k of Object.keys(args)) {
+    if (!allowed.includes(k)) {
+      throw Object.assign(new Error(`Unexpected argument '${k}'`), { rpcCode: -32602 });
+    }
+  }
+}
+
+function isValidRequestId(id) {
+  return typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+}
+
 async function callTool(name, args = {}) {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
-    throw new Error("Tool arguments must be a JSON object");
+    throw Object.assign(new Error("Tool arguments must be a JSON object"), { rpcCode: -32602 });
+  }
+  if (!TOOL_MAP.has(name)) {
+    throw Object.assign(new Error(`Unknown tool: ${name}`), { rpcCode: -32602 });
   }
   const client = await clientPromise;
   switch (name) {
     case "orbit_discover":
+      assertAllowedKeys(args, []);
       return await client.discover();
     case "orbit_get_state":
-      return await client.getState();
-    case "orbit_list_escrows": {
-      const limit = args.limit === undefined ? 10 : Number(args.limit);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
-        throw new Error("limit must be an integer between 1 and 20");
+      assertAllowedKeys(args, ["payer"]);
+      if (args.payer !== undefined && typeof args.payer !== "string") {
+        throw Object.assign(new Error("payer must be a string"), { rpcCode: -32602 });
       }
-      return await client.getEscrows(limit);
+      return await client.getState(args.payer || "");
+    case "orbit_list_escrows": {
+      assertAllowedKeys(args, ["limit"]);
+      if (args.limit !== undefined && (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 20)) {
+        throw Object.assign(new Error("limit must be an integer between 1 and 20"), { rpcCode: -32602 });
+      }
+      return await client.getEscrows(args.limit ?? 10);
     }
     case "orbit_call_provider": {
+      assertAllowedKeys(args, ["provider", "fault"]);
       if (!VALID_PROVIDERS.has(args.provider)) {
-        throw new Error("provider must be 'oracle' or 'weather'");
+        throw Object.assign(new Error("provider must be 'oracle' or 'weather'"), { rpcCode: -32602 });
       }
       const fault = args.fault ?? "none";
       if (!VALID_FAULTS.has(fault)) {
-        throw new Error("fault must be one of none, slow, drift, forge");
+        throw Object.assign(new Error("fault must be one of none, slow, drift, forge"), { rpcCode: -32602 });
+      }
+      if (args.provider === "oracle" && fault === "drift") {
+        throw Object.assign(new Error("drift fault is only supported for weather provider"), { rpcCode: -32602 });
       }
       return await client.runScenario(args.provider, fault);
     }
     case "orbit_call_custom_api": {
+      assertAllowedKeys(args, ["url", "requiredFields"]);
       if (typeof args.url !== "string" || !args.url.trim()) {
-        throw new Error("url is required");
+        throw Object.assign(new Error("url is required"), { rpcCode: -32602 });
       }
       if (args.requiredFields !== undefined && !Array.isArray(args.requiredFields)) {
-        throw new Error("requiredFields must be an array of strings");
+        throw Object.assign(new Error("requiredFields must be an array of strings"), { rpcCode: -32602 });
       }
       const fields = (args.requiredFields ?? []).map((x) => {
-        if (typeof x !== "string") throw new Error("each requiredField must be a string");
+        if (typeof x !== "string") throw Object.assign(new Error("each requiredField must be a string"), { rpcCode: -32602 });
         return x.trim();
       }).filter(Boolean);
       return await client.callCustomApi(args.url, fields);
     }
     case "orbit_run_sponsored":
+      assertAllowedKeys(args, ["provider"]);
       if (!VALID_PROVIDERS.has(args.provider)) {
-        throw new Error("provider must be 'oracle' or 'weather'");
+        throw Object.assign(new Error("provider must be 'oracle' or 'weather'"), { rpcCode: -32602 });
       }
       return await client.runSponsored(args.provider);
-    default:
-      throw new Error(`Unknown tool: ${name}`);
   }
 }
 
+let activeToolCalls = 0;
+
 async function handleMessage(msg) {
-  if (!msg || typeof msg !== "object" || Array.isArray(msg) || typeof msg.method !== "string") {
-    sendError(null, -32600, "Invalid Request");
+  if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    sendError(isValidRequestId(msg?.id) ? msg.id : null, -32600, "Invalid Request");
     return;
   }
+
+  const isNotification = !Object.prototype.hasOwnProperty.call(msg, "id");
   const { id, method, params } = msg;
 
-  if (method === "notifications/initialized" || method === "notifications/cancelled") return;
+  if (!isNotification && !isValidRequestId(id)) {
+    sendError(null, -32600, "Invalid Request id");
+    return;
+  }
+  if (isNotification) return;
 
   if (method === "initialize") {
+    const reqVer = typeof params?.protocolVersion === "string" ? params.protocolVersion : "2024-11-05";
     send({
       jsonrpc: "2.0",
       id,
       result: {
-        protocolVersion: params?.protocolVersion || "2024-11-05",
+        protocolVersion: SUPPORTED_PROTOCOLS.has(reqVer) ? reqVer : "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "orbit-escrow-mcp", version: "2.2.0" },
+        serverInfo: { name: "orbit-escrow-mcp", version: "2.3.0" },
       },
     });
     return;
@@ -235,31 +299,46 @@ async function handleMessage(msg) {
     return;
   }
   if (method === "tools/call") {
+    if (!params || typeof params !== "object" || typeof params.name !== "string") {
+      sendError(id, -32602, "Invalid params: tools/call requires params.name");
+      return;
+    }
+    if (activeToolCalls >= MAX_CONCURRENT) {
+      sendError(id, -32000, "Too many concurrent tool calls");
+      return;
+    }
+    activeToolCalls += 1;
     try {
-      const data = await callTool(params?.name, params?.arguments ?? {});
+      const data = await callTool(params.name, params.arguments ?? {});
       send({
         jsonrpc: "2.0",
         id,
         result: { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], isError: false },
       });
     } catch (err) {
-      send({
-        jsonrpc: "2.0",
-        id,
-        result: { content: [{ type: "text", text: err?.message || String(err) }], isError: true },
-      });
+      if (err?.rpcCode === -32602) {
+        sendError(id, -32602, err.message);
+      } else {
+        send({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: err?.message || String(err) }], isError: true },
+        });
+      }
+    } finally {
+      activeToolCalls -= 1;
     }
     return;
   }
-  if (id !== undefined) {
-    sendError(id, -32601, `Method not found: ${method}`);
-  }
+  sendError(id, -32601, `Method not found: ${method}`);
 }
 
-let activeJobs = 0;
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  const trimmed = line.trim();
+// Bounded frame reader (drops oversized lines > 1 MiB safely without OOM)
+let buf = Buffer.alloc(0);
+let droppingOversized = false;
+
+function processLine(lineBuf) {
+  const trimmed = lineBuf.toString("utf8").trim();
   if (!trimmed) return;
   let msg;
   try {
@@ -268,16 +347,42 @@ rl.on("line", (line) => {
     sendError(null, -32700, "Parse error");
     return;
   }
-  if (activeJobs >= MAX_CONCURRENT) {
-    sendError(msg?.id ?? null, -32000, "Too many concurrent requests");
-    return;
+  void handleMessage(msg).catch((err) => {
+    if (msg && Object.prototype.hasOwnProperty.call(msg, "id") && isValidRequestId(msg.id)) {
+      sendError(msg.id, -32603, err?.message || "Internal error");
+    }
+  });
+}
+
+process.stdin.on("data", (chunk) => {
+  let offset = 0;
+  while (offset < chunk.length) {
+    const nl = chunk.indexOf(0x0a, offset);
+    if (nl === -1) {
+      const rem = chunk.subarray(offset);
+      if (droppingOversized) break;
+      if (buf.length + rem.length > MAX_LINE_BYTES) {
+        buf = Buffer.alloc(0);
+        droppingOversized = true;
+        sendError(null, -32600, `Message exceeded ${MAX_LINE_BYTES} bytes limit`);
+      } else {
+        buf = Buffer.concat([buf, rem]);
+      }
+      break;
+    }
+    const piece = chunk.subarray(offset, nl);
+    offset = nl + 1;
+    if (droppingOversized) {
+      droppingOversized = false;
+      continue;
+    }
+    if (buf.length + piece.length > MAX_LINE_BYTES) {
+      buf = Buffer.alloc(0);
+      sendError(null, -32600, `Message exceeded ${MAX_LINE_BYTES} bytes limit`);
+      continue;
+    }
+    const full = buf.length ? Buffer.concat([buf, piece]) : piece;
+    buf = Buffer.alloc(0);
+    processLine(full);
   }
-  activeJobs += 1;
-  handleMessage(msg)
-    .catch((err) => {
-      sendError(msg?.id ?? null, -32603, err?.message || "Internal error");
-    })
-    .finally(() => {
-      activeJobs -= 1;
-    });
 });

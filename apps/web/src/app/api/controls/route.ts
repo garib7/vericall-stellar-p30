@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { Keypair } from "@stellar/stellar-sdk";
 import { explainContractError, explorerTx, invoke, ledgerNow, read, sc, xlmBalance } from "@/lib/chain";
-import { checkRateLimit, requireJsonContentType } from "@/lib/http";
+import { checkRateLimit, parseJsonBody, requireJsonContentType } from "@/lib/http";
 import { attestationMessage, hex, sha256, signAttestation } from "@/lib/pq";
 import { oracleProvider, weatherProvider } from "@/lib/providers";
 
@@ -19,7 +19,9 @@ const DEFAULTS = {
   weather: { price: 3_500_000n, sla: 5000 },
 } as const;
 
-/** Constant-time token verification using SHA-256 digests (eliminates length timing oracle). */
+/** Process-local mutex prevents concurrent round-trip tests from racing each other. */
+let activeControlTest = false;
+
 function hasAdminBearer(req: Request): boolean {
   const expected = process.env.ORBIT_ADMIN_API_TOKEN || "";
   if (!expected) return false;
@@ -37,7 +39,7 @@ export async function POST(req: Request) {
   const rlErr = checkRateLimit(req, "controls", 15, 60_000);
   if (rlErr) return rlErr;
 
-  const body = await req.json().catch(() => ({}));
+  const body = await parseJsonBody(req);
   const action = String(body.action || "");
   const agentSecret = process.env.ORBIT_AGENT_SECRET;
   const adminSecret = process.env.ORBIT_ADMIN_SECRET;
@@ -47,8 +49,10 @@ export async function POST(req: Request) {
   const agent = Keypair.fromSecret(agentSecret);
 
   try {
-    // CRIT-01 & H-2 fix: Safe round-trip demo test with strict [0.01, 0.49] bounds & verified block
     if (action === "test_budget_guard") {
+      if (activeControlTest) {
+        return NextResponse.json({ error: "Another security round-trip test is in progress. Retry in a few seconds." }, { status: 409 });
+      }
       const capXlm = Number(body.perCallMaxXlm ?? 0.1);
       if (!Number.isFinite(capXlm) || capXlm < 0.01 || capXlm > 0.49) {
         return NextResponse.json(
@@ -60,93 +64,104 @@ export async function POST(req: Request) {
       if (stroops <= 0n) {
         return NextResponse.json({ error: "budget stroops must be positive" }, { status: 400 });
       }
-      const setRes = await invoke(agent, "set_budget", [sc.addr(agent.publicKey()), sc.i128(stroops)]);
-      let blockedError = "";
-      let resetTx = "";
-      let probeSucceeded = false;
+      activeControlTest = true;
       try {
-        const probeHash = sha256(JSON.stringify({ probe: "budget", ts: Date.now(), n: crypto.randomBytes(8).toString("hex") }));
-        await invoke(agent, "lock", [
-          sc.addr(agent.publicKey()),
-          sc.addr(PROVIDERS.oracle),
-          sc.bytes(probeHash),
-          sc.u32(60),
-          sc.i128(DEFAULTS.oracle.price),
-          sc.u32(DEFAULTS.oracle.sla),
-        ]);
-        probeSucceeded = true;
-      } catch (e) {
-        blockedError = explainContractError((e as Error).message.slice(0, 300));
+        const setRes = await invoke(agent, "set_budget", [sc.addr(agent.publicKey()), sc.i128(stroops)]);
+        let blockedError = "";
+        let resetTx = "";
+        let probeSucceeded = false;
+        try {
+          const probeHash = sha256(JSON.stringify({ probe: "budget", ts: Date.now(), n: crypto.randomBytes(8).toString("hex") }));
+          await invoke(agent, "lock", [
+            sc.addr(agent.publicKey()),
+            sc.addr(PROVIDERS.oracle),
+            sc.bytes(probeHash),
+            sc.u32(60),
+            sc.i128(DEFAULTS.oracle.price),
+            sc.u32(DEFAULTS.oracle.sla),
+          ]);
+          probeSucceeded = true;
+        } catch (e) {
+          blockedError = explainContractError((e as Error).message.slice(0, 300));
+        } finally {
+          const rst = await invoke(agent, "set_budget", [sc.addr(agent.publicKey()), sc.i128(0)]);
+          resetTx = rst.hash;
+        }
+        if (probeSucceeded || !blockedError) {
+          return NextResponse.json(
+            { ok: false, error: "Budget probe was not blocked due to concurrent reset; cap restored to 0." },
+            { status: 409 }
+          );
+        }
+        return NextResponse.json({
+          ok: true,
+          action,
+          capXlm,
+          blockedError,
+          setTx: setRes.hash,
+          setUrl: explorerTx(setRes.hash),
+          resetTx,
+          resetUrl: explorerTx(resetTx),
+        });
       } finally {
-        const rst = await invoke(agent, "set_budget", [sc.addr(agent.publicKey()), sc.i128(0)]);
-        resetTx = rst.hash;
+        activeControlTest = false;
       }
-      if (probeSucceeded || !blockedError) {
-        return NextResponse.json(
-          { ok: false, error: "Budget probe was not blocked due to concurrent reset; cap restored to 0." },
-          { status: 409 }
-        );
-      }
-      return NextResponse.json({
-        ok: true,
-        action,
-        capXlm,
-        blockedError,
-        setTx: setRes.hash,
-        setUrl: explorerTx(setRes.hash),
-        resetTx,
-        resetUrl: explorerTx(resetTx),
-      });
     }
 
-    // CRIT-01: Safe round-trip demo test — pauses provider, proves Error #10 on-chain, ALWAYS resumes
     if (action === "test_kill_switch") {
       if (!adminSecret) return NextResponse.json({ error: "admin not configured" }, { status: 500 });
       if (body.provider !== "oracle" && body.provider !== "weather") {
         return NextResponse.json({ error: "provider must be 'oracle' or 'weather'" }, { status: 400 });
       }
+      if (activeControlTest) {
+        return NextResponse.json({ error: "Another security round-trip test is in progress. Retry in a few seconds." }, { status: 409 });
+      }
       const admin = Keypair.fromSecret(adminSecret);
       const name = body.provider as keyof typeof PROVIDERS;
-      const pauseRes = await invoke(admin, "set_paused", [sc.addr(PROVIDERS[name]), sc.bool(true)]);
-      let blockedError = "";
-      let resumeTx = "";
-      let probeSucceeded = false;
+      activeControlTest = true;
       try {
-        const probeHash = sha256(JSON.stringify({ probe: "killswitch", name, ts: Date.now(), n: crypto.randomBytes(8).toString("hex") }));
-        await invoke(agent, "lock", [
-          sc.addr(agent.publicKey()),
-          sc.addr(PROVIDERS[name]),
-          sc.bytes(probeHash),
-          sc.u32(60),
-          sc.i128(DEFAULTS[name].price),
-          sc.u32(DEFAULTS[name].sla),
-        ]);
-        probeSucceeded = true;
-      } catch (e) {
-        blockedError = explainContractError((e as Error).message.slice(0, 300));
+        const pauseRes = await invoke(admin, "set_paused", [sc.addr(PROVIDERS[name]), sc.bool(true)]);
+        let blockedError = "";
+        let resumeTx = "";
+        let probeSucceeded = false;
+        try {
+          const probeHash = sha256(JSON.stringify({ probe: "killswitch", name, ts: Date.now(), n: crypto.randomBytes(8).toString("hex") }));
+          await invoke(agent, "lock", [
+            sc.addr(agent.publicKey()),
+            sc.addr(PROVIDERS[name]),
+            sc.bytes(probeHash),
+            sc.u32(60),
+            sc.i128(DEFAULTS[name].price),
+            sc.u32(DEFAULTS[name].sla),
+          ]);
+          probeSucceeded = true;
+        } catch (e) {
+          blockedError = explainContractError((e as Error).message.slice(0, 300));
+        } finally {
+          const res = await invoke(admin, "set_paused", [sc.addr(PROVIDERS[name]), sc.bool(false)]);
+          resumeTx = res.hash;
+        }
+        if (probeSucceeded || !blockedError) {
+          return NextResponse.json(
+            { ok: false, error: "Kill-switch probe was not blocked due to concurrent resume; provider resumed." },
+            { status: 409 }
+          );
+        }
+        return NextResponse.json({
+          ok: true,
+          action,
+          provider: name,
+          blockedError,
+          pauseTx: pauseRes.hash,
+          pauseUrl: explorerTx(pauseRes.hash),
+          resumeTx,
+          resumeUrl: explorerTx(resumeTx),
+        });
       } finally {
-        const res = await invoke(admin, "set_paused", [sc.addr(PROVIDERS[name]), sc.bool(false)]);
-        resumeTx = res.hash;
+        activeControlTest = false;
       }
-      if (probeSucceeded || !blockedError) {
-        return NextResponse.json(
-          { ok: false, error: "Kill-switch probe was not blocked due to concurrent resume; provider resumed." },
-          { status: 409 }
-        );
-      }
-      return NextResponse.json({
-        ok: true,
-        action,
-        provider: name,
-        blockedError,
-        pauseTx: pauseRes.hash,
-        pauseUrl: explorerTx(pauseRes.hash),
-        resumeTx,
-        resumeUrl: explorerTx(resumeTx),
-      });
     }
 
-    // Raw persistent mutations require bearer admin token so anonymous visitors cannot brick the live demo
     if (action === "set_budget") {
       if (!hasAdminBearer(req)) {
         return NextResponse.json(
@@ -206,12 +221,12 @@ export async function POST(req: Request) {
       const nonce = crypto.randomBytes(16).toString("hex");
       const requestHash = sha256(JSON.stringify({ sponsored: true, name, ts: Date.now(), nonce }));
 
-      // v2.2: lock_sponsored includes BOTH max_price and max_latency_ms slippage guards
+      // v2.3: sponsored timeout capped at <= 36 ledgers (use 30)
       const lock = await invoke(agent, "lock_sponsored", [
         sc.addr(agent.publicKey()),
         sc.addr(provider),
         sc.bytes(requestHash),
-        sc.u32(120),
+        sc.u32(30),
         sc.i128(DEFAULTS[name].price),
         sc.u32(DEFAULTS[name].sla),
       ]);
@@ -223,7 +238,7 @@ export async function POST(req: Request) {
       });
 
       const t0 = performance.now();
-      const data = name === "oracle" ? await oracleProvider() : await weatherProvider(0);
+      const data = name === "oracle" ? await oracleProvider(true) : await weatherProvider(0, true);
       const latencyMs = Math.round(performance.now() - t0);
       const ok = data.quality_ok;
       const responseHash = sha256(JSON.stringify(data));
@@ -257,6 +272,7 @@ export async function POST(req: Request) {
         provider: name,
         ok,
         latencyMs,
+        maxLatencyMs: DEFAULTS[name].sla,
         state,
         rejected: false,
         lockTx: lock.hash,
@@ -264,6 +280,7 @@ export async function POST(req: Request) {
         steps,
         data,
         agentDeltaStroops: (after - before).toString(),
+        callFeeStroops: "0",
         providerStats: JSON.parse(JSON.stringify(prov, (_, x) => (typeof x === "bigint" ? x.toString() : x))),
         promoStats: JSON.parse(JSON.stringify(promo, (_, x) => (typeof x === "bigint" ? x.toString() : x))),
         ledger: await ledgerNow(),

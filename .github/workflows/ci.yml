@@ -6,9 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   contract:
-    name: Soroban Contract (34 tests + WASM no_std)
+    name: Soroban Contract (unit/adversarial tests + WASM no_std)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,13 +21,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: contracts/orbit-escrow
-      - name: Run cargo test (34 unit & adversarial tests)
+      - name: Run cargo test
         working-directory: contracts/orbit-escrow
         run: cargo test
       - name: Verify #![no_std] WASM release build
         working-directory: contracts/orbit-escrow
-        env:
-          STELLAR_CLI_VERSION: "30.0.1"
         run: cargo build --target wasm32v1-none --release
 
   packages-and-web:
@@ -37,16 +38,22 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
+      - name: Syntax-check scripts
+        run: |
+          node --check scripts/deploy-testnet.mjs
+          node --check scripts/benchmark-cap0087.mjs
       - name: Test @orbit-escrow/sdk
         working-directory: packages/orbit-sdk
         run: npm test
-      - name: Test @orbit-escrow/mcp
+      - name: Test @orbit-escrow/mcp (SDK + standalone fallback)
         working-directory: packages/orbit-mcp
         run: npm test
       - name: Install web dependencies
         working-directory: apps/web
         run: npm ci
-      - name: Run real-module web security & XDR unit tests (8 tests)
+      - name: Strict TypeScript check on @orbit-escrow/sdk types
+        run: ./apps/web/node_modules/.bin/tsc --noEmit --strict --skipLibCheck packages/orbit-sdk/index.d.ts
+      - name: Run real-module web security, SSRF & XDR unit tests
         working-directory: apps/web
         run: npm test
       - name: Typegen, typecheck & build web app

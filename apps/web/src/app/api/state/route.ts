@@ -11,16 +11,25 @@ export async function GET(req: Request) {
     const payerParam = (searchParams.get("payer") || "").trim();
     const validParamPayer = payerParam && StrKey.isValidEd25519PublicKey(payerParam) ? payerParam : "";
 
-    const [ledger, nextIdRaw] = await Promise.all([ledgerNow(), read("next_id", [])]);
+    const [ledger, nextIdRaw, treasuryRaw, pqVerRaw] = await Promise.all([
+      ledgerNow(),
+      read("next_id", []),
+      read("treasury", []).catch(() => 0n),
+      read("pq_version", []).catch(() => 1),
+    ]);
+    const treasuryStroops = BigInt((treasuryRaw as bigint | number | string) ?? 0).toString();
     const out: Record<string, unknown> = {
       network: "stellar-testnet",
       protocol: 30,
-      version: "2.2.0",
+      version: "2.3.0",
       contract: CONTRACT_ID,
       explorer: explorerContract(CONTRACT_ID),
       ledger,
       nextEscrowId: Number(nextIdRaw ?? 1),
+      pqVersion: Number(pqVerRaw ?? 1),
       pqPublicKeyFingerprint: pqPublicKeyFingerprint(),
+      treasuryStroops,
+      treasuryXlm: Number(treasuryStroops) / 1e7,
     };
 
     const secret = process.env.ORBIT_AGENT_SECRET;
@@ -39,6 +48,11 @@ export async function GET(req: Request) {
 
     const promoSubject = validParamPayer || agentAddr;
     out.promoSubject = promoSubject;
+    if (promoSubject) {
+      const clRaw = await read("claimable", [sc.addr(promoSubject)]).catch(() => 0n);
+      out.claimableStroops = BigInt((clRaw as bigint | number | string) ?? 0).toString();
+      out.claimableXlm = Number(out.claimableStroops) / 1e7;
+    }
 
     const providers: Record<string, unknown> = {};
     for (const [k, v] of [

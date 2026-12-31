@@ -16,7 +16,10 @@ type OnchainProvider = {
   max_latency_ms: number;
   bond: bigint | number | string;
   encumbered?: bigint | number | string;
+  sponsored_encumbered?: bigint | number | string;
   paused: boolean;
+  self_paused?: boolean;
+  sponsored_enabled?: boolean;
   served: number;
   breached: number;
 };
@@ -25,7 +28,9 @@ type OnchainPromo = {
   pool: bigint | number | string;
   admin_pool?: bigint | number | string;
   provider_pool?: bigint | number | string;
-  slashed_pool?: bigint | number | string;
+  admin_encumbered?: bigint | number | string;
+  admin_max_price?: bigint | number | string;
+  admin_max_latency_ms?: number;
   per_wallet: number;
 };
 
@@ -35,7 +40,12 @@ export async function OPTIONS() {
 
 export async function GET() {
   try {
-    const [ledger, nextIdRaw] = await Promise.all([ledgerNow(), read("next_id", [])]);
+    const [ledger, nextIdRaw, treasuryRaw] = await Promise.all([
+      ledgerNow(),
+      read("next_id", []),
+      read("treasury", []).catch(() => 0n),
+    ]);
+    const treasuryXlm = Number(BigInt((treasuryRaw as bigint | number | string) ?? 0)) / 1e7;
     const providers: Record<string, unknown> = {};
     const accepts: unknown[] = [];
 
@@ -55,7 +65,8 @@ export async function GET() {
       const bondXlm = p ? Number(BigInt(p.bond)) / 1e7 : 0;
       const encumberedXlm = p ? Number(BigInt(p.encumbered ?? 0)) / 1e7 : 0;
       const promoPoolXlm = pr ? Number(BigInt(pr.pool)) / 1e7 : 0;
-      const slashedPoolXlm = pr ? Number(BigInt(pr.slashed_pool ?? 0)) / 1e7 : 0;
+      const adminPoolXlm = pr ? Number(BigInt(pr.admin_pool ?? 0)) / 1e7 : 0;
+      const providerPoolXlm = pr ? Number(BigInt(pr.provider_pool ?? 0)) / 1e7 : 0;
 
       providers[k] = {
         address: addr,
@@ -64,11 +75,13 @@ export async function GET() {
         maxLatencyMs: p?.max_latency_ms ?? 0,
         bondXlm,
         encumberedXlm,
-        paused: Boolean(p?.paused),
+        paused: Boolean(p?.paused || p?.self_paused),
+        sponsoredEnabled: p?.sponsored_enabled ?? true,
         served: Number(p?.served ?? 0),
         breached: Number(p?.breached ?? 0),
         promoPoolXlm,
-        slashedPoolXlm,
+        adminPoolXlm,
+        providerPoolXlm,
         promoPerWallet: Number(pr?.per_wallet ?? 0),
       };
 
@@ -99,12 +112,13 @@ export async function GET() {
     const manifest = {
       x402Version: 1,
       protocol: "orbit-escrow",
-      version: "2.2.0",
+      version: "2.3.0",
       network: "stellar:testnet",
       networkPassphrase: NETWORK_PASSPHRASE,
       protocolVersion: 30,
       rpcUrl: PUBLIC_RPC_URL,
       contractId: CONTRACT_ID,
+      treasuryXlm,
       asset: {
         code: "XLM",
         sac: XLM_SAC,
@@ -122,21 +136,25 @@ export async function GET() {
         publicKeyBytes: 1312,
         publicKeyFingerprint: pqPublicKeyFingerprint(),
         versionedKeys: true,
+        persistentPqKeys: true,
+        emergencyRevocation: true,
       },
       security: {
         atomicConstructor: true,
+        twoStepAdmin: true,
         slashMultiplier: 2,
         minBondRule: "bond - encumbered >= 2 * price",
+        sponsoredBondCap: "sponsored_encumbered <= bond / 2",
         slaSnapshot: "Escrow.max_latency_ms",
         slippageGuard: "max_price + max_latency_ms (lock & lock_sponsored)",
-        timeoutBounds: "12..=360 ledgers (~1-30 min)",
+        timeoutBounds: "dynamic (12 + ceil(SLA/4s))..=360 ledgers (sponsored <= 36)",
+        pullOverPushClaim: true,
+        protocolTreasury: true,
         spendGuard: "set_budget",
-        killSwitch: "set_paused",
+        killSwitch: "set_paused + set_self_paused",
         antiSybilPromo: true,
         sponsorIsolatedPromo: true,
-        slashedPoolNonWithdrawable: true,
         socketPinnedSsrf: true,
-        withdrawals: ["withdraw_bond", "withdraw_promo"],
         auditDoc: "https://github.com/garib7/vericall-stellar-p30/blob/main/SECURITY.md",
       },
       endpoints: {

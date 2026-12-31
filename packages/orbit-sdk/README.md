@@ -1,6 +1,6 @@
 # @orbit-escrow/sdk
 
-Zero-dependency JavaScript/TypeScript client for **Orbit Escrow v2.2** on Stellar Protocol 30 (CAP-0087 `ML-DSA-44` post-quantum attestation + 2× SLA bond slashing + real HTTP `402`).
+Zero-dependency JavaScript/TypeScript client for **Orbit Escrow v2.3** on Stellar Protocol 30 (CAP-0087 `ML-DSA-44` post-quantum attestation + 2× SLA bond slashing + protocol treasury + real HTTP `402`).
 
 > **Monorepo usage:** Import directly via `./packages/orbit-sdk/index.mjs` (local package in this repository).
 
@@ -40,5 +40,5 @@ console.log(audit.escrows);
 ## Tests
 
 ```bash
-npm test
+cd packages/orbit-sdk && npm test
 ```

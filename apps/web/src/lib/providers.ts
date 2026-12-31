@@ -5,8 +5,9 @@ const CACHE_TTL_MS = 5000;
 const readingCache = new Map<string, { at: number; readings: Reading[] }>();
 const inflight = new Map<string, Promise<Reading[]>>();
 
-async function getJson(url: string, headers: Record<string, string> = {}) {
-  const r = await fetch(url, { headers, signal: timeout(4500), cache: "no-store" });
+/** Per-source timeout kept strictly below oracle's 3,500 ms SLA to prevent straggler-induced slashing. */
+async function getJson(url: string, headers: Record<string, string> = {}, timeoutMs = 2200) {
+  const r = await fetch(url, { headers, signal: timeout(timeoutMs), cache: "no-store" });
   if (!r.ok) throw new Error(`${new URL(url).host} HTTP ${r.status}`);
   return r.json();
 }
@@ -68,13 +69,20 @@ async function collect(jobs: [string, () => Promise<number>][]): Promise<Reading
   );
 }
 
-/** Cached + single-flight deduplicated upstream reader (prevents stampedes and drift cache-bypass). */
-async function collectCached(key: string, quorum: number, fetcher: () => Promise<Reading[]>): Promise<Reading[]> {
-  const cached = readingCache.get(key);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-    return cached.readings.map((r) => ({ ...r }));
+/** Cached + single-flight deduplicated upstream reader (bypassable for live SLA-measured paid calls). */
+async function collectCached(
+  key: string,
+  quorum: number,
+  fetcher: () => Promise<Reading[]>,
+  bypassCache = false
+): Promise<Reading[]> {
+  if (!bypassCache) {
+    const cached = readingCache.get(key);
+    if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+      return cached.readings.map((r) => ({ ...r }));
+    }
   }
-  let p = inflight.get(key);
+  let p = bypassCache ? undefined : inflight.get(key);
   if (!p) {
     p = fetcher()
       .then((readings) => {
@@ -85,21 +93,26 @@ async function collectCached(key: string, quorum: number, fetcher: () => Promise
         return readings;
       })
       .finally(() => {
-        inflight.delete(key);
+        if (!bypassCache) inflight.delete(key);
       });
-    inflight.set(key, p);
+    if (!bypassCache) inflight.set(key, p);
   }
   const readings = await p;
   return readings.map((r) => ({ ...r }));
 }
 
-/** Exported for unit testing (verifies NaN / non-finite readings never bypass quorum/spread checks). */
+/**
+ * Evaluate quorum and spread quality.
+ * Supports either absolute `maxSpread` (e.g., 3 °C for weather) or relative `maxSpreadPct`
+ * (e.g., 0.005 = 0.5% for BTC oracle so normal price volatility never causes false slashing).
+ */
 export function finish(
   provider: ProviderBody["provider"],
   unit: string,
   quorum: number,
   maxSpread: number,
-  readings: Reading[]
+  readings: Reading[],
+  opts?: { maxSpreadPct?: number }
 ): ProviderBody {
   const vals = readings
     .filter((r) => typeof r.value === "number" && Number.isFinite(r.value))
@@ -107,14 +120,19 @@ export function finish(
   const ok = vals.length;
   const med = ok ? median(vals) : null;
   const spread = ok ? Math.max(...vals) - Math.min(...vals) : null;
+  const effectiveMaxSpread =
+    opts?.maxSpreadPct !== undefined && med !== null && med > 0
+      ? Math.max(maxSpread, Math.abs(med) * opts.maxSpreadPct)
+      : maxSpread;
+
   let quality_ok = true;
   let note = "quorum reached, sources agree";
   if (ok < quorum) {
     quality_ok = false;
     note = `only ${ok}/${quorum} sources answered`;
-  } else if (spread === null || !Number.isFinite(spread) || spread > maxSpread) {
+  } else if (spread === null || !Number.isFinite(spread) || spread > effectiveMaxSpread) {
     quality_ok = false;
-    note = `sources disagree: spread ${spread !== null ? spread.toFixed(2) : "invalid"} > ${maxSpread}`;
+    note = `sources disagree: spread ${spread !== null ? spread.toFixed(2) : "invalid"} > ${effectiveMaxSpread.toFixed(2)}`;
   }
   return {
     provider,
@@ -130,17 +148,22 @@ export function finish(
   };
 }
 
-export async function oracleProvider(): Promise<ProviderBody> {
-  const readings = await collectCached("oracle", 3, () =>
-    collect([
-      ["Bitstamp", async () => asFiniteNumber((await getJson("https://www.bitstamp.net/api/v2/ticker/btcusd/")).last, "Bitstamp")],
-      ["Coinbase", async () => asFiniteNumber((await getJson("https://api.coinbase.com/v2/prices/BTC-USD/spot")).data?.amount, "Coinbase")],
-      ["CoinGecko", async () => asFiniteNumber((await getJson("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd")).bitcoin?.usd, "CoinGecko")],
-      ["CoinPaprika", async () => asFiniteNumber((await getJson("https://api.coinpaprika.com/v1/tickers/btc-bitcoin")).quotes?.USD?.price, "CoinPaprika")],
-      ["MEXC", async () => asFiniteNumber((await getJson("https://api.mexc.com/api/v3/ticker/price?symbol=BTCUSDT")).price, "MEXC")],
-    ])
+export async function oracleProvider(bypassCache = false): Promise<ProviderBody> {
+  const readings = await collectCached(
+    "oracle",
+    3,
+    () =>
+      collect([
+        ["Bitstamp", async () => asFiniteNumber((await getJson("https://www.bitstamp.net/api/v2/ticker/btcusd/")).last, "Bitstamp")],
+        ["Coinbase", async () => asFiniteNumber((await getJson("https://api.coinbase.com/v2/prices/BTC-USD/spot")).data?.amount, "Coinbase")],
+        ["CoinGecko", async () => asFiniteNumber((await getJson("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd")).bitcoin?.usd, "CoinGecko")],
+        ["CoinPaprika", async () => asFiniteNumber((await getJson("https://api.coinpaprika.com/v1/tickers/btc-bitcoin")).quotes?.USD?.price, "CoinPaprika")],
+        ["MEXC", async () => asFiniteNumber((await getJson("https://api.mexc.com/api/v3/ticker/price?symbol=BTCUSDT")).price, "MEXC")],
+      ]),
+    bypassCache
   );
-  return finish("oracle", "USD/BTC", 3, 150, readings);
+  // Relative 0.5% spread guard (minimum $150) avoids false slashing during normal BTC volatility
+  return finish("oracle", "USD/BTC", 3, 150, readings, { maxSpreadPct: 0.005 });
 }
 
 const IST = { lat: 41.0082, lon: 28.9784 };
@@ -150,34 +173,39 @@ export function clampDrift(raw: number): number {
   return Math.max(-50, Math.min(50, raw));
 }
 
-export async function weatherProvider(driftC = 0): Promise<ProviderBody> {
+export async function weatherProvider(driftC = 0, bypassCache = false): Promise<ProviderBody> {
   const safeDrift = clampDrift(driftC);
-  // Audit H-5 fix: always cache raw upstream readings first, then apply drift ONLY to cloned copy
-  const readings = await collectCached("weather", 3, () => {
-    const om = async (model: string) =>
-      asFiniteNumber(
-        (await getJson(`https://api.open-meteo.com/v1/${model}?latitude=${IST.lat}&longitude=${IST.lon}&current=temperature_2m`)).current
-          ?.temperature_2m,
-        model
-      );
-    return collect([
-      [
-        "MET Norway",
-        async () =>
-          asFiniteNumber(
-            (
-              await getJson(
-                `https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${IST.lat}&lon=${IST.lon}`,
-                { "User-Agent": "orbit-escrow/2.2 github.com/garib7/vericall-stellar-p30" }
-              )
-            ).properties?.timeseries?.[0]?.data?.instant?.details?.air_temperature,
-            "MET Norway"
-          ),
-      ],
-      ["DWD ICON", () => om("dwd-icon")],
-      ["NOAA GFS", () => om("gfs")],
-    ]);
-  });
+  const readings = await collectCached(
+    "weather",
+    3,
+    () => {
+      const om = async (model: string) =>
+        asFiniteNumber(
+          (await getJson(`https://api.open-meteo.com/v1/${model}?latitude=${IST.lat}&longitude=${IST.lon}&current=temperature_2m`, {}, 3500)).current
+            ?.temperature_2m,
+          model
+        );
+      return collect([
+        [
+          "MET Norway",
+          async () =>
+            asFiniteNumber(
+              (
+                await getJson(
+                  `https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=${IST.lat}&lon=${IST.lon}`,
+                  { "User-Agent": "orbit-escrow/2.3 github.com/garib7/vericall-stellar-p30" },
+                  3500
+                )
+              ).properties?.timeseries?.[0]?.data?.instant?.details?.air_temperature,
+              "MET Norway"
+            ),
+        ],
+        ["DWD ICON", () => om("dwd-icon")],
+        ["NOAA GFS", () => om("gfs")],
+      ]);
+    },
+    bypassCache
+  );
 
   if (safeDrift && readings[2]?.value !== null) {
     readings[2].value += safeDrift;

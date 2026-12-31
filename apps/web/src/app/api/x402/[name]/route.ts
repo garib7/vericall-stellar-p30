@@ -31,6 +31,7 @@ type OnchainProvider = {
   bond: bigint | number | string;
   encumbered?: bigint | number | string;
   paused: boolean;
+  self_paused?: boolean;
 };
 
 type OnchainPromo = {
@@ -84,7 +85,6 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
   const origin = new URL(req.url).origin;
   const paymentHeader = (req.headers.get("x-payment") || req.headers.get("payment-signature") || "").trim();
 
-  // Genuine HTTP 402 Payment Required challenge when no X-PAYMENT header is supplied
   if (!paymentHeader) {
     const reqPayload = {
       x402Version: 1,
@@ -133,11 +133,10 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
     });
   }
 
-  // Rate-limit state-changing x402 settlements
-  const rlErr = checkRateLimit(req, "x402", 15, 60_000);
+  // Pass CORS headers on 429 so browser SDK clients can read Retry-After cleanly
+  const rlErr = checkRateLimit(req, "x402", 15, 60_000, CORS_HEADERS);
   if (rlErr) return rlErr;
 
-  // Parse X-PAYMENT (supports "demo" or base64 JSON { mode: "demo" })
   let isDemo = paymentHeader.toLowerCase() === "demo";
   if (!isDemo) {
     try {
@@ -181,7 +180,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
     lockHash = lock.hash;
 
     const t0 = performance.now();
-    const data = name === "oracle" ? await oracleProvider() : await weatherProvider(0);
+    const data = name === "oracle" ? await oracleProvider(true) : await weatherProvider(0, true);
     const latencyMs = Math.round(performance.now() - t0);
     const ok = data.quality_ok;
     const responseHash = sha256(JSON.stringify(data));
@@ -197,6 +196,13 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
       sc.bytes(sig),
     ]);
     const state = ["Open", "Released", "Refunded", "Reclaimed"][Number(st.value)] ?? String(st.value);
+    let claimTx: string | undefined;
+    if (state === "Refunded") {
+      try {
+        const cl = await invoke(agent, "claim", [sc.addr(agent.publicKey())]);
+        claimTx = cl.hash;
+      } catch {}
+    }
 
     const paymentReceipt = {
       x402Version: 1,
@@ -207,6 +213,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ name: st
       latencyMs,
       lockTx: lock.hash,
       settleTx: st.hash,
+      ...(claimTx ? { claimTx } : {}),
       explorerUrl: explorerTx(st.hash),
       sigPrefix: hex(sig).slice(0, 32),
     };

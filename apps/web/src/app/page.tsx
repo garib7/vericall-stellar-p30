@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { DICT, LANGUAGES, type Lang } from "@/lib/i18n";
 
 type Step = { step: string; tx?: string; url?: string; detail?: string };
@@ -9,12 +9,14 @@ type RunResult = {
   provider: string;
   ok: boolean;
   latencyMs: number;
+  maxLatencyMs?: number;
   state: string;
   rejected: boolean;
   steps: Step[];
   data?: { readings?: { source: string; value: number | null; error?: string }[]; median: number | null; spread: number | null; unit: string };
   customPreview?: string | null;
   agentDeltaStroops: string;
+  callFeeStroops?: string;
   error?: string;
 };
 
@@ -40,11 +42,20 @@ type ProviderInfo = {
     max_latency_ms?: number;
     bond?: string;
     encumbered?: string;
+    sponsored_encumbered?: string;
     paused?: boolean;
+    self_paused?: boolean;
+    sponsored_enabled?: boolean;
     served?: number;
     breached?: number;
   };
-  promo?: { pool?: string; per_wallet?: number };
+  promo?: {
+    pool?: string;
+    admin_pool?: string;
+    provider_pool?: string;
+    admin_encumbered?: string;
+    per_wallet?: number;
+  };
   promoUsed?: number;
 };
 
@@ -52,12 +63,17 @@ type ProtocolState = {
   ledger?: number;
   agentBalanceXlm?: number;
   agentBudgetXlm?: number;
+  treasuryXlm?: number;
+  claimableXlm?: number;
+  pqVersion?: number;
   pqPublicKeyFingerprint?: string;
   contract?: string;
   explorer?: string;
   providers?: Record<string, ProviderInfo>;
   error?: string;
 };
+
+const TESTNET_PASSPHRASE = "Test SDF Network ; September 2015";
 
 const CUSTOM_PRESETS = [
   { url: "https://open.er-api.com/v6/latest/USD", fields: "result, rates.TRY" },
@@ -81,23 +97,36 @@ const res = await orbit.fetchWith402("oracle");`;
 const MCP_SNIPPET = `node packages/orbit-mcp/index.mjs`;
 const CURL_402_SNIPPET = `curl -i https://orbit-escrow-stellar.vercel.app/api/x402/oracle`;
 
-const xlm = (s: string) => (Number(s || 0) / 1e7).toFixed(4);
+const xlmSigned = (s: string) => {
+  const n = Number(s || 0) / 1e7;
+  return `${n > 0 ? "+" : ""}${n.toFixed(4)}`;
+};
 const shortAddr = (a: string) => (a && a.length > 12 ? `${a.slice(0, 5)}…${a.slice(-4)}` : a);
 
-async function fetchJson<T = Record<string, unknown>>(url: string, init?: RequestInit): Promise<T> {
+async function fetchJson<T = Record<string, unknown>>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T }> {
   const res = await fetch(url, init);
   const text = await res.text();
   try {
-    return (text ? JSON.parse(text) : {}) as T;
+    const parsed = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
+    if (!res.ok && !parsed.error) {
+      parsed.error = `HTTP ${res.status}: ${res.statusText || "Request failed"}`;
+    }
+    return { ok: res.ok, status: res.status, data: parsed as T };
   } catch {
-    return { error: `HTTP ${res.status}: ${text.slice(0, 140) || res.statusText}` } as T;
+    return {
+      ok: false,
+      status: res.status,
+      data: { error: `HTTP ${res.status}: ${text.slice(0, 140) || res.statusText}` } as T,
+    };
   }
 }
 
 export default function Home() {
   const [lang, setLang] = useState<Lang>("en");
   const [busy, setBusy] = useState<string | null>(null);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [refreshErr, setRefreshErr] = useState<string>("");
   const [res, setRes] = useState<RunResult | null>(null);
   const [state, setState] = useState<ProtocolState | null>(null);
   const [escrows, setEscrows] = useState<EscrowEntry[]>([]);
@@ -110,16 +139,27 @@ export default function Home() {
   const [walletMode, setWalletMode] = useState<"demo" | "freighter">("demo");
   const [walletAddr, setWalletAddr] = useState<string>("");
   const [walletNet, setWalletNet] = useState<string>("");
+  const [walletPassphrase, setWalletPassphrase] = useState<string>("");
   const [walletErr, setWalletErr] = useState<string>("");
+  const [connectingWallet, setConnectingWallet] = useState<boolean>(false);
 
   const resultRef = useRef<HTMLDivElement | null>(null);
+  const busyRef = useRef<boolean>(false);
   const reclaimGenRef = useRef<number>(0);
   const refreshGenRef = useRef<number>(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const langRef = useRef<Lang>("en");
+  const lastScrollKeyRef = useRef<string>("");
 
   const t = DICT[lang];
+  langRef.current = lang;
   const isFreighter = walletMode === "freighter" && Boolean(walletAddr);
-  const wrongNet = Boolean(walletNet && walletNet.toUpperCase() !== "TESTNET");
+  const wrongNet = Boolean(
+    walletMode === "freighter" &&
+      walletAddr &&
+      ((walletPassphrase && walletPassphrase !== TESTNET_PASSPHRASE) ||
+        (walletNet && walletNet.toUpperCase() !== "TESTNET"))
+  );
 
   useEffect(() => {
     try {
@@ -137,10 +177,49 @@ export default function Home() {
   }, [lang]);
 
   useEffect(() => {
-    if (res && resultRef.current) {
-      resultRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (!busy) {
+      setElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const iv = setInterval(() => setElapsedSec(Math.floor((Date.now() - start) / 1000)), 500);
+    return () => clearInterval(iv);
+  }, [busy]);
+
+  useEffect(() => {
+    const key = res ? `${res.escrowId || ""}:${res.error || ""}` : "";
+    if (res && key && key !== lastScrollKeyRef.current && resultRef.current) {
+      lastScrollKeyRef.current = key;
+      const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      resultRef.current.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "nearest" });
     }
   }, [res]);
+
+  // Refresh Freighter network/account when user refocuses window
+  const syncFreighterDetails = useCallback(async () => {
+    if (!walletAddr) return;
+    try {
+      const api = await import("@stellar/freighter-api");
+      const [addrRes, netRes] = await Promise.all([api.getAddress(), api.getNetworkDetails()]);
+      if (addrRes.address) setWalletAddr(addrRes.address);
+      if (!netRes.error) {
+        setWalletNet(netRes.network || "");
+        setWalletPassphrase(netRes.networkPassphrase || "");
+        if (netRes.networkPassphrase && netRes.networkPassphrase !== TESTNET_PASSPHRASE) {
+          setWalletErr(DICT[langRef.current].freighterWrongNet);
+        } else {
+          setWalletErr("");
+        }
+      }
+    } catch {}
+  }, [walletAddr]);
+
+  useEffect(() => {
+    if (!walletAddr) return;
+    const onFocus = () => { void syncFreighterDetails(); };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [walletAddr, syncFreighterDetails]);
 
   function changeLang(next: Lang) {
     setLang(next);
@@ -150,13 +229,30 @@ export default function Home() {
   }
 
   async function copyText(id: string, text: string) {
+    let ok = false;
     try {
-      if (!navigator.clipboard) throw new Error("no clipboard");
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch {}
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {}
+    }
+    if (ok) {
       setCopiedId(id);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedId((cur) => (cur === id ? "" : cur)), 1400);
-    } catch {}
+    }
   }
 
   const refresh = useCallback(async () => {
@@ -167,22 +263,33 @@ export default function Home() {
       const stateUrl = payer ? `/api/state?payer=${encodeURIComponent(payer)}` : "/api/state";
       const [sRes, eRes] = await Promise.all([
         fetchJson<ProtocolState>(stateUrl),
-        fetchJson<{ escrows?: EscrowEntry[] }>("/api/escrows?limit=10"),
+        fetchJson<{ escrows?: EscrowEntry[]; error?: string }>("/api/escrows?limit=10"),
       ]);
       if (refreshGenRef.current !== gen) return;
-      setState(sRes);
-      if (Array.isArray(eRes?.escrows)) setEscrows(eRes.escrows);
+      if (sRes.ok) {
+        setState(sRes.data);
+        setRefreshErr("");
+      } else {
+        setRefreshErr(sRes.data.error || "State refresh failed");
+        setState((prev) => prev ?? sRes.data);
+      }
+      if (eRes.ok && Array.isArray(eRes.data?.escrows)) {
+        setEscrows(eRes.data.escrows);
+      }
     } catch (e) {
       if (refreshGenRef.current !== gen) return;
+      setRefreshErr((e as Error).message || "Network error");
       setState((prev) => prev ?? { error: (e as Error).message || "Failed to load protocol state" });
     } finally {
       if (refreshGenRef.current === gen) setRefreshing(false);
     }
   }, [isFreighter, walletAddr]);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => { void refresh(); }, [refresh]);
 
   async function connectFreighter() {
+    if (connectingWallet || busyRef.current) return;
+    setConnectingWallet(true);
     setWalletErr("");
     try {
       const api = await import("@stellar/freighter-api");
@@ -192,100 +299,143 @@ export default function Home() {
         return;
       }
       const access = await api.requestAccess();
-      if (access.error) {
-        setWalletErr(access.error.message || t.freighterRejected);
+      if (access.error || !access.address) {
+        setWalletErr(access.error?.message || t.freighterRejected);
         return;
       }
       const net = await api.getNetworkDetails();
       setWalletAddr(access.address);
-      setWalletNet(net.network || "");
-      setWalletMode("freighter");
-      if (net.network && net.network.toUpperCase() !== "TESTNET") {
+      if (net.error) {
+        setWalletNet("");
+        setWalletPassphrase("");
         setWalletErr(t.freighterWrongNet);
+      } else {
+        setWalletNet(net.network || "");
+        setWalletPassphrase(net.networkPassphrase || "");
+        if (net.networkPassphrase && net.networkPassphrase !== TESTNET_PASSPHRASE) {
+          setWalletErr(t.freighterWrongNet);
+        }
       }
+      setWalletMode("freighter");
     } catch (e) {
       setWalletErr((e as Error).message || String(e));
+    } finally {
+      setConnectingWallet(false);
     }
   }
 
   function disconnectFreighter() {
+    if (busyRef.current) return;
     setWalletAddr("");
     setWalletNet("");
+    setWalletPassphrase("");
     setWalletErr("");
     setWalletMode("demo");
   }
 
   async function runViaFreighter(provider: "oracle" | "weather", sponsored = false) {
-    if (wrongNet) throw new Error(t.freighterWrongNet);
+    const api = await import("@stellar/freighter-api");
+    const [addrNow, netNow] = await Promise.all([api.getAddress(), api.getNetworkDetails()]);
+    if (netNow.error || netNow.networkPassphrase !== TESTNET_PASSPHRASE) {
+      setWalletNet(netNow.network || "");
+      setWalletPassphrase(netNow.networkPassphrase || "");
+      throw new Error(t.freighterWrongNet);
+    }
+    const activeAddr = addrNow.address || walletAddr;
+    if (!activeAddr) throw new Error(t.freighterRejected);
+    if (activeAddr !== walletAddr) setWalletAddr(activeAddr);
+
+    // Pass UI-observed price & SLA as slippage guards to prepare-lock
+    const provInfo = state?.providers?.[provider]?.onchain;
     const prep = await fetchJson<{
       xdr?: string;
       networkPassphrase?: string;
       requestHashHex?: string;
+      prepareToken?: string;
       error?: string;
     }>("/api/wallet/prepare-lock", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ payer: walletAddr, provider, sponsored }),
+      body: JSON.stringify({
+        payer: activeAddr,
+        provider,
+        sponsored,
+        maxPriceStroops: provInfo?.price || undefined,
+        maxLatencyMs: provInfo?.max_latency_ms || undefined,
+      }),
     });
-    if (prep.error || !prep.xdr || !prep.networkPassphrase || !prep.requestHashHex) {
-      throw new Error(prep.error || "Failed to prepare transaction.");
+    if (!prep.ok || !prep.data.xdr || !prep.data.networkPassphrase || !prep.data.requestHashHex) {
+      throw new Error(prep.data.error || "Failed to prepare transaction.");
+    }
+    if (prep.data.networkPassphrase !== TESTNET_PASSPHRASE) {
+      throw new Error("Unexpected network passphrase returned by server.");
     }
 
-    const api = await import("@stellar/freighter-api");
-    const signed = await api.signTransaction(prep.xdr, {
-      networkPassphrase: prep.networkPassphrase,
-      address: walletAddr,
+    const signed = await api.signTransaction(prep.data.xdr, {
+      networkPassphrase: TESTNET_PASSPHRASE,
+      address: activeAddr,
     });
-    if (signed.error) throw new Error(signed.error.message || t.freighterRejected);
+    if (signed.error || !signed.signedTxXdr) {
+      throw new Error(signed.error?.message || t.freighterRejected);
+    }
 
-    return await fetchJson<RunResult>("/api/wallet/complete", {
+    const done = await fetchJson<RunResult>("/api/wallet/complete", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         signedXdr: signed.signedTxXdr,
-        requestHashHex: prep.requestHashHex,
+        requestHashHex: prep.data.requestHashHex,
+        prepareToken: prep.data.prepareToken,
       }),
     });
+    return done.data;
   }
 
   async function run(s: (typeof SCENARIOS)[number]) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     reclaimGenRef.current += 1;
     setBusy(s.id); setRes(null); setReclaimStatus(null); setCtrlMsg(null);
     try {
       if (isFreighter && s.fault === "none") {
         setRes(await runViaFreighter(s.provider, false));
       } else {
-        setRes(
-          await fetchJson<RunResult>("/api/run", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ provider: s.provider, fault: s.fault }),
-          })
-        );
+        const out = await fetchJson<RunResult>("/api/run", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: s.provider, fault: s.fault }),
+        });
+        setRes(out.data);
       }
     } catch (e) { setRes({ error: (e as Error).message || String(e) } as RunResult); }
-    setBusy(null); refresh();
+    busyRef.current = false;
+    setBusy(null); void refresh();
   }
 
-  async function runCustom() {
+  async function runCustom(ev?: FormEvent) {
+    ev?.preventDefault();
+    if (busyRef.current || !customUrl.trim()) return;
+    busyRef.current = true;
     reclaimGenRef.current += 1;
     setBusy("custom"); setRes(null); setReclaimStatus(null); setCtrlMsg(null);
     try {
-      setRes(
-        await fetchJson<RunResult>("/api/custom", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ url: customUrl, requiredFields: customFields }),
-        })
-      );
+      const out = await fetchJson<RunResult>("/api/custom", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: customUrl, requiredFields: customFields }),
+      });
+      setRes(out.data);
     } catch (e) { setRes({ error: (e as Error).message || String(e) } as RunResult); }
-    setBusy(null); refresh();
+    busyRef.current = false;
+    setBusy(null); void refresh();
   }
 
   async function testBudgetGuard() {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy("budget"); setCtrlMsg(null);
     try {
-      const r = await fetchJson<{ ok?: boolean; blockedError?: string; setUrl?: string; resetUrl?: string; error?: string }>(
+      const { data: r } = await fetchJson<{ ok?: boolean; blockedError?: string; setUrl?: string; resetUrl?: string; error?: string }>(
         "/api/controls",
         {
           method: "POST",
@@ -298,21 +448,21 @@ export default function Home() {
           r.setUrl ? { label: `set_budget (${t.viewTx})`, url: r.setUrl } : null,
           r.resetUrl ? { label: `reset (${t.viewTx})`, url: r.resetUrl } : null,
         ].filter((x): x is { label: string; url: string } => Boolean(x));
-        setCtrlMsg({
-          text: `${r.blockedError || t.errorTitle} · 0 XLM (${t.unlimited})`,
-          links,
-        });
+        setCtrlMsg({ text: `${r.blockedError || t.errorTitle} · 0 XLM (${t.unlimited})`, links });
       } else {
         setCtrlMsg({ text: r.error || t.errorTitle, bad: true });
       }
     } catch (e) { setCtrlMsg({ text: (e as Error).message || String(e), bad: true }); }
-    setBusy(null); refresh();
+    busyRef.current = false;
+    setBusy(null); void refresh();
   }
 
   async function testKillSwitch(provider: "oracle" | "weather") {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(`pause-${provider}`); setCtrlMsg(null);
     try {
-      const r = await fetchJson<{ ok?: boolean; blockedError?: string; pauseUrl?: string; resumeUrl?: string; error?: string }>(
+      const { data: r } = await fetchJson<{ ok?: boolean; blockedError?: string; pauseUrl?: string; resumeUrl?: string; error?: string }>(
         "/api/controls",
         {
           method: "POST",
@@ -325,70 +475,111 @@ export default function Home() {
           r.pauseUrl ? { label: `${t.pausedLabel} (${t.viewTx})`, url: r.pauseUrl } : null,
           r.resumeUrl ? { label: `${t.activeLabel} (${t.viewTx})`, url: r.resumeUrl } : null,
         ].filter((x): x is { label: string; url: string } => Boolean(x));
-        setCtrlMsg({
-          text: `${provider}: ${r.blockedError || t.errorTitle} → ${t.activeLabel}`,
-          links,
-        });
+        setCtrlMsg({ text: `${provider}: ${r.blockedError || t.errorTitle} → ${t.activeLabel}`, links });
       } else {
         setCtrlMsg({ text: r.error || t.errorTitle, bad: true });
       }
     } catch (e) { setCtrlMsg({ text: (e as Error).message || String(e), bad: true }); }
-    setBusy(null); refresh();
+    busyRef.current = false;
+    setBusy(null); void refresh();
   }
 
   async function runSponsored(provider: "oracle" | "weather") {
+    if (busyRef.current) return;
+    busyRef.current = true;
     reclaimGenRef.current += 1;
     setBusy(`promo-${provider}`); setRes(null); setReclaimStatus(null); setCtrlMsg(null);
     try {
       const r = isFreighter
         ? await runViaFreighter(provider, true)
-        : await fetchJson<RunResult>("/api/controls", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ action: "run_sponsored", provider }),
-          });
-      if (r.error) {
+        : (
+            await fetchJson<RunResult>("/api/controls", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ action: "run_sponsored", provider }),
+            })
+          ).data;
+      if (r.error && !(r.steps && r.steps.length > 0)) {
         setCtrlMsg({ text: r.error, bad: true });
       } else {
         setRes(r);
       }
     } catch (e) { setCtrlMsg({ text: (e as Error).message || String(e), bad: true }); }
-    setBusy(null); refresh();
+    busyRef.current = false;
+    setBusy(null); void refresh();
   }
 
   async function doReclaim() {
-    if (!res || reclaimStatus?.busy) return;
+    if (!res || busyRef.current || reclaimStatus?.busy) return;
     const gen = ++reclaimGenRef.current;
     const id = res.escrowId;
-    setReclaimStatus({ text: t.reclaimWaiting, busy: true });
-    for (let i = 0; i < 12; i++) {
+    setReclaimStatus({ text: DICT[langRef.current].reclaimWaiting, busy: true });
+    for (let i = 0; i < 20; i++) {
       if (reclaimGenRef.current !== gen) return;
-      const r = await fetchJson<{ ok?: boolean; url?: string; error?: string }>("/api/reclaim", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id }),
-      }).catch((): { ok?: boolean; url?: string; error?: string } => ({ ok: false, error: "" }));
+      const out = await fetchJson<{ ok?: boolean; url?: string; claimUrl?: string; remainingLedgers?: number; error?: string }>(
+        "/api/reclaim",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id }),
+        }
+      ).catch(() => ({ ok: false, status: 0, data: { error: "" } as { ok?: boolean; url?: string; claimUrl?: string; remainingLedgers?: number; error?: string } }));
       if (reclaimGenRef.current !== gen) return;
-      if (r.ok) {
-        setReclaimStatus({ text: t.reclaimDone, url: r.url, busy: false, done: true });
-        setRes((cur) => (cur && cur.escrowId === id ? { ...cur, state: "Reclaimed", rejected: false } : cur));
-        refresh();
+      const r = out.data;
+      if (out.ok && r.ok) {
+        setReclaimStatus({ text: DICT[langRef.current].reclaimDone, url: r.claimUrl || r.url, busy: false, done: true });
+        setRes((cur) =>
+          cur && cur.escrowId === id
+            ? {
+                ...cur,
+                state: "Reclaimed",
+                rejected: false,
+                agentDeltaStroops: "0",
+                steps: [...(cur.steps || []), { step: "Reclaimed after expiry & claimed", url: r.claimUrl || r.url }],
+              }
+            : cur
+        );
+        void refresh();
         return;
+      }
+      if (out.status === 429) {
+        setReclaimStatus({ text: r.error || "Rate limited — retry shortly.", busy: false });
+        return;
+      }
+      if (typeof r.remainingLedgers === "number" && r.remainingLedgers > 0) {
+        setReclaimStatus({
+          text: `${DICT[langRef.current].reclaimWaiting} (${r.remainingLedgers} ledger)`,
+          busy: true,
+        });
       }
       if (r.error && (r.error.includes("no longer Open") || r.error.includes("not found") || r.error.includes("invalid"))) {
         setReclaimStatus({ text: r.error, busy: false });
         return;
       }
-      await new Promise((x) => setTimeout(x, 6000));
+      await new Promise((x) => setTimeout(x, 5000));
     }
     if (reclaimGenRef.current === gen) {
-      setReclaimStatus({ text: t.reclaimRetry, busy: false });
+      setReclaimStatus({ text: DICT[langRef.current].reclaimRetry, busy: false });
     }
   }
 
-  const anyPaused = Object.values(state?.providers || {}).some((p) => Boolean(p.onchain?.paused));
+  const anyPaused = Object.values(state?.providers || {}).some((p) => Boolean(p.onchain?.paused || p.onchain?.self_paused));
   const activeBudget = Number(state?.agentBudgetXlm ?? 0);
   const badge = res ? (res.rejected ? "Rejected" : res.state) : "";
+  const showReclaimBtn = Boolean(res && (res.rejected || res.state === "Open") && !reclaimStatus?.done && res.escrowId);
+
+  const renderWithLinks = (msg: string) => {
+    const m = msg.match(/(https:\/\/friendbot\.stellar\.org\/[^\s)]+)/);
+    if (!m) return msg;
+    const [pre, post] = msg.split(m[1]);
+    return (
+      <>
+        {pre}
+        <a href={m[1]} target="_blank" rel="noreferrer">{m[1]}</a>
+        {post}
+      </>
+    );
+  };
 
   return (
     <div className="wrap">
@@ -402,7 +593,7 @@ export default function Home() {
             <span className="pill mono">{t.networkPill}</span>
             <select
               className="lang-select mono"
-              aria-label="Language"
+              aria-label={t.stateHeading}
               value={lang}
               onChange={(e) => changeLang(e.target.value as Lang)}
             >
@@ -414,38 +605,43 @@ export default function Home() {
           <div className="wallet-bar">
             {walletAddr ? (
               <>
-                <span className="mode-toggle" role="group" aria-label="Wallet mode">
+                <span className="mode-toggle" role="group" aria-label="Demo / Freighter">
                   <button
                     className={walletMode === "demo" ? "chip active" : "chip"}
                     aria-pressed={walletMode === "demo"}
-                    onClick={() => setWalletMode("demo")}
+                    disabled={!!busy}
+                    onClick={() => { setWalletMode("demo"); setWalletErr(""); }}
                   >
                     {t.demoAgent}
                   </button>
                   <button
                     className={walletMode === "freighter" ? "chip active" : "chip"}
                     aria-pressed={walletMode === "freighter"}
-                    onClick={() => setWalletMode("freighter")}
+                    disabled={!!busy}
+                    onClick={() => { setWalletMode("freighter"); void syncFreighterDetails(); }}
                   >
                     {t.freighter}
                   </button>
                 </span>
                 <span className="pill mono wallet-pill">{shortAddr(walletAddr)}{walletNet ? ` · ${walletNet}` : ""}</span>
-                <button className="ghost sm-btn" onClick={disconnectFreighter}>{t.disconnect}</button>
+                <button className="ghost sm-btn" disabled={!!busy} onClick={disconnectFreighter}>{t.disconnect}</button>
               </>
             ) : (
-              <button className="ghost sm-btn" onClick={connectFreighter}>{t.connectFreighter}</button>
+              <button className="ghost sm-btn" disabled={!!busy || connectingWallet} onClick={() => void connectFreighter()}>
+                {connectingWallet ? t.loading : t.connectFreighter}
+              </button>
             )}
           </div>
         </div>
       </header>
 
-      <main>
-        {walletErr && <p className="wallet-err mono" role="status" aria-live="polite">{walletErr}</p>}
-        {(anyPaused || activeBudget > 0) && (
+      <main aria-busy={!!busy}>
+        {walletErr && walletMode === "freighter" && <p className="wallet-err mono" role="status" aria-live="polite">{walletErr}</p>}
+        {(anyPaused || activeBudget > 0 || refreshErr) && (
           <div className="alert-banner mono" role="status" aria-live="polite">
             {anyPaused && <div>{t.alertPaused}</div>}
             {activeBudget > 0 && <div>{t.alertBudget} {activeBudget} XLM</div>}
+            {refreshErr && <div>{refreshErr}</div>}
           </div>
         )}
 
@@ -467,44 +663,57 @@ export default function Home() {
           </div>
         </details>
 
-        <h2 className="sr-only">Live Testnet Scenarios</h2>
+        <h2 className="sr-only">{t.runLive}</h2>
         <div className="grid">
           {SCENARIOS.map((s, idx) => {
             const copy = t.scenarios[idx];
             const isBad = "bad" in s && Boolean(s.bad);
             const signMode = isFreighter && s.fault === "none";
+            const prPrice = state?.providers?.[s.provider]?.onchain?.price;
+            const prSla = state?.providers?.[s.provider]?.onchain?.max_latency_ms;
             return (
               <div key={s.id} className={"card" + (isBad ? " bad" : "")}>
                 <h3>{copy.title}</h3>
                 <p>{copy.text}</p>
+                {prPrice && prSla && (
+                  <span className="dim mono" style={{ fontSize: "0.73rem" }}>
+                    {(Number(prPrice) / 1e7).toFixed(2)} XLM · ≤ {prSla} ms
+                  </span>
+                )}
                 <span className="expect">→ {copy.expect}</span>
                 <button
                   className={isBad ? "bad-btn" : ""}
                   disabled={!!busy || (signMode && wrongNet)}
-                  onClick={() => run(s)}
+                  onClick={() => void run(s)}
                 >
-                  {busy === s.id ? t.runningOnChain : signMode ? t.signAndRun : isFreighter ? `${t.runLive} ${t.demoOnlyTag}` : t.runLive}
+                  {busy === s.id ? `${t.runningOnChain} (${elapsedSec}s)` : signMode ? t.signAndRun : isFreighter ? `${t.runLive} ${t.demoOnlyTag}` : t.runLive}
                 </button>
               </div>
             );
           })}
         </div>
 
+        {busy && !res && (
+          <div className="panel" role="status" aria-live="polite">
+            <span className="mono dim">{t.runningOnChain} ({elapsedSec}s)</span>
+          </div>
+        )}
+
         {res && (
-          <div className="panel result-panel" ref={resultRef} aria-live="polite">
-            <h2>
+          <div className="panel result-panel" ref={resultRef}>
+            <h2 aria-live="polite">
               {res.error ? t.errorTitle : <>{t.escrowLabel} #{res.escrowId} <span className={"badge " + badge}>{t.stateLabels[badge] ?? badge}</span></>}
             </h2>
-            {res.error && <p className="dim mono">{res.error}</p>}
+            {res.error && <p className="dim mono">{renderWithLinks(res.error)}</p>}
             {res.steps?.length > 0 && (
               <div style={{ marginTop: 12 }}>
                 {res.steps.map((s, i) => (
                   <div className="step" key={i}>
-                    <span className={"dot" + (s.step.includes("REJECTED") ? " bad" : "")} />
+                    <span className={"dot" + (s.step.includes("REJECTED") ? " bad" : "")} aria-hidden="true" />
                     <div>
                       <div>{s.step}</div>
                       {s.detail && <div className="dim mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{s.detail}</div>}
-                      {s.url && <a className="mono" style={{ fontSize: 12 }} href={s.url} target="_blank" rel="noreferrer">{s.tx?.slice(0, 16)}… {t.viewExplorer}</a>}
+                      {s.url && <a className="mono" style={{ fontSize: 12 }} href={s.url} target="_blank" rel="noreferrer">{s.tx ? `${s.tx.slice(0, 16)}… ` : ""}{t.viewExplorer}</a>}
                     </div>
                   </div>
                 ))}
@@ -513,23 +722,43 @@ export default function Home() {
             {!res.error && res.data && (
               <>
                 <div className="kv" style={{ marginTop: 12 }}>
-                  <div><span className="dim">{t.latency}</span><b>{res.latencyMs} ms</b></div>
+                  <div>
+                    <span className="dim">{t.latency}</span>
+                    <b>{res.latencyMs} ms{res.maxLatencyMs ? <span className="dim" style={{ fontSize: 12, fontWeight: 400 }}> / ≤ {res.maxLatencyMs} ms</span> : null}</b>
+                  </div>
                   <div><span className="dim">{t.dataQuality}</span><b>{res.ok ? t.qualityOk : t.qualityBad}</b></div>
-                  <div><span className="dim">{t.walletDelta}</span><b>{xlm(res.agentDeltaStroops)} XLM</b></div>
+                  <div>
+                    <span className="dim">{t.walletDelta}</span>
+                    <b className={Number(res.agentDeltaStroops) > 0 ? "pos-delta" : undefined}>{xlmSigned(res.agentDeltaStroops)} XLM</b>
+                    {res.fault === "sponsored" && <span className="dim mono" style={{ fontSize: 11 }}>call fee: 0.0000 XLM</span>}
+                  </div>
                   <div><span className="dim">{res.data.unit}</span><b>{res.data.median !== null ? res.data.median.toFixed(2) : (res.ok ? t.verified : t.failed)}</b></div>
                 </div>
                 {Array.isArray(res.data.readings) && res.data.readings.length > 0 && (
                   <div className="table-wrap" style={{ marginTop: 14 }}>
                     <table>
                       <thead><tr><th>{t.source}</th><th>{t.value}</th></tr></thead>
-                      <tbody>{res.data.readings.map((r) => (<tr key={r.source}><td>{r.source}</td><td className="mono">{r.value === null ? <span className="dim">{r.error}</span> : r.value}</td></tr>))}</tbody>
+                      <tbody>
+                        {res.data.readings.map((r, idx) => (
+                          <tr key={`${r.source}-${idx}`}>
+                            <td>{r.source}</td>
+                            <td className="mono wrap-cell">
+                              {r.value === null ? (
+                                <span className={r.error === "MISSING" ? "err-text" : "dim"}>{r.error}</span>
+                              ) : (
+                                r.value
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
                     </table>
                   </div>
                 )}
                 {res.customPreview && <pre className="json mono" style={{ marginTop: 12 }}>{res.customPreview}</pre>}
-                {res.rejected && res.fault === "forge" && !reclaimStatus?.done && (
+                {showReclaimBtn && (
                   <p style={{ marginTop: 12 }}>
-                    <button className="ghost" disabled={Boolean(reclaimStatus?.busy)} onClick={doReclaim}>{t.reclaimBtn}</button>{" "}
+                    <button className="ghost" disabled={!!busy || Boolean(reclaimStatus?.busy)} onClick={() => void doReclaim()}>{t.reclaimBtn}</button>{" "}
                     {reclaimStatus && (
                       <span className="dim mono" role="status" aria-live="polite">
                         {reclaimStatus.text}{" "}
@@ -553,24 +782,24 @@ export default function Home() {
           <p className="dim" style={{ margin: 0, fontSize: "0.86rem" }}>{t.customDesc}</p>
           <div className="presets">
             {CUSTOM_PRESETS.map((p, idx) => (
-              <button key={p.url + idx} className="ghost" disabled={!!busy} onClick={() => { setCustomUrl(p.url); setCustomFields(p.fields); }}>
+              <button key={p.url + idx} type="button" className="ghost" disabled={!!busy} onClick={() => { setCustomUrl(p.url); setCustomFields(p.fields); }}>
                 {t.customPresets[idx]}
               </button>
             ))}
           </div>
-          <div className="form-row">
+          <form className="form-row" onSubmit={(e) => void runCustom(e)}>
             <label className="lbl">
               {t.customUrlLabel}
-              <input className="inp mono" value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} placeholder="https://open.er-api.com/v6/latest/USD" />
+              <input type="url" className="inp mono" value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} placeholder="https://open.er-api.com/v6/latest/USD" />
             </label>
             <label className="lbl">
               {t.customFieldsLabel}
               <input className="inp mono" value={customFields} onChange={(e) => setCustomFields(e.target.value)} placeholder="result, rates.TRY" />
             </label>
-            <button disabled={!!busy || !customUrl.trim()} onClick={runCustom}>
-              {busy === "custom" ? t.runningOnChain : isFreighter ? `${t.customRunBtn} ${t.demoOnlyTag}` : t.customRunBtn}
+            <button type="submit" disabled={!!busy || !customUrl.trim()}>
+              {busy === "custom" ? `${t.runningOnChain} (${elapsedSec}s)` : isFreighter ? `${t.customRunBtn} ${t.demoOnlyTag}` : t.customRunBtn}
             </button>
-          </div>
+          </form>
         </div>
 
         <div className="panel">
@@ -580,7 +809,7 @@ export default function Home() {
               <h3>{t.budgetTitle}</h3>
               <p className="dim" style={{ margin: 0, fontSize: "0.82rem" }}>{t.budgetDesc}</p>
               <div className="ctrl-row">
-                <button disabled={!!busy} onClick={testBudgetGuard}>
+                <button disabled={!!busy} onClick={() => void testBudgetGuard()}>
                   {busy === "budget" ? t.budgetRunning : t.budgetTestBtn}
                 </button>
               </div>
@@ -590,11 +819,11 @@ export default function Home() {
               <h3>{t.killTitle}</h3>
               <p className="dim" style={{ margin: 0, fontSize: "0.82rem" }}>{t.killDesc}</p>
               {(["oracle", "weather"] as const).map((k) => {
-                const paused = Boolean(state?.providers?.[k]?.onchain?.paused);
+                const paused = Boolean(state?.providers?.[k]?.onchain?.paused || state?.providers?.[k]?.onchain?.self_paused);
                 return (
                   <div className="ctrl-row" key={k} style={{ justifyContent: "space-between" }}>
                     <span className="mono">{k}: <span className={paused ? "pill-bad" : "pill-ok"}>{paused ? t.pausedLabel : t.activeLabel}</span></span>
-                    <button className="warn" disabled={!!busy} onClick={() => testKillSwitch(k)}>
+                    <button className="warn" disabled={!!busy} onClick={() => void testKillSwitch(k)}>
                       {busy === `pause-${k}` ? t.killRunning : t.killTestBtn}
                     </button>
                   </div>
@@ -606,21 +835,24 @@ export default function Home() {
               <h3>{t.promoTitle}</h3>
               <p className="dim" style={{ margin: 0, fontSize: "0.82rem" }}>{t.promoDesc}</p>
               {(["oracle", "weather"] as const).map((k) => {
-                const pr = state?.providers?.[k]?.promo;
-                const used = state?.providers?.[k]?.promoUsed ?? 0;
+                const prov = state?.providers?.[k];
+                const pr = prov?.promo;
+                const used = prov?.promoUsed ?? 0;
                 const poolStroops = Number(pr?.pool ?? 0);
-                const priceStroops = Number(state?.providers?.[k]?.onchain?.price ?? 0);
+                const priceStroops = Number(prov?.onchain?.price ?? 0);
                 const poolXlm = (poolStroops / 1e7).toFixed(2);
                 const lim = pr?.per_wallet ?? 0;
-                const exhausted = (lim > 0 && used >= lim) || (priceStroops > 0 && poolStroops < priceStroops);
+                const notReady = !prov || refreshing;
+                const exhausted = !notReady && ((lim > 0 && used >= lim) || (priceStroops > 0 && poolStroops < priceStroops) || poolStroops === 0);
                 return (
                   <div className="ctrl-row" key={k} style={{ justifyContent: "space-between" }}>
-                    <span className="mono" style={{ fontSize: "0.8rem" }}>{k}: {poolXlm} XLM ({used}/{lim})</span>
+                    <span className="mono" style={{ fontSize: "0.8rem" }}>
+                      {k}: {prov ? `${poolXlm} XLM (${used}/${lim})` : t.loading}
+                    </span>
                     <button
                       className="ghost"
-                      disabled={!!busy || exhausted || (isFreighter && wrongNet)}
-                      title={exhausted && !isFreighter ? t.connectFreighter : undefined}
-                      onClick={() => runSponsored(k)}
+                      disabled={!!busy || notReady || exhausted || (isFreighter && wrongNet)}
+                      onClick={() => void runSponsored(k)}
                     >
                       {busy === `promo-${k}` ? t.runningOnChain : isFreighter ? t.signFreeBtn : t.tryFreeBtn}
                     </button>
@@ -644,12 +876,12 @@ export default function Home() {
         <div className="panel">
           <div className="panel-head">
             <h2>{t.auditHeading}</h2>
-            <button className="ghost sm-btn" disabled={!!busy || refreshing} onClick={() => refresh()}>
+            <button className="ghost sm-btn" disabled={!!busy || refreshing} onClick={() => void refresh()}>
               {refreshing ? t.refreshingBtn : t.refreshBtn}
             </button>
           </div>
           {escrows.length === 0 ? (
-            <span className="dim">{t.noEscrows}</span>
+            <span className="dim">{refreshing ? t.loading : t.noEscrows}</span>
           ) : (
             <div className="table-wrap">
               <table>
@@ -693,10 +925,11 @@ export default function Home() {
           {!state ? <span className="dim">{t.loading}</span> : state.error ? <span className="dim">{state.error}</span> : (
             <>
               <div className="kv">
-                <div><span className="dim">{t.ledger}</span><b className="mono">{state.ledger}</b></div>
-                <div><span className="dim">{t.agentBalance}</span><b>{state.agentBalanceXlm?.toFixed(2)} XLM</b></div>
+                <div><span className="dim">{t.ledger}</span><b className="mono">{state.ledger ?? "—"}</b></div>
+                <div><span className="dim">{t.agentBalance}</span><b>{state.agentBalanceXlm != null ? `${state.agentBalanceXlm.toFixed(2)} XLM` : "—"}</b></div>
                 <div><span className="dim">{t.agentBudget}</span><b>{activeBudget > 0 ? `${activeBudget} XLM` : t.unlimited}</b></div>
-                <div><span className="dim">{t.pqKey}</span><b className="mono" style={{ fontSize: 13 }}>{state.pqPublicKeyFingerprint?.slice(0, 16)}…</b></div>
+                <div><span className="dim">Treasury</span><b>{state.treasuryXlm != null ? `${state.treasuryXlm.toFixed(2)} XLM` : "0.00 XLM"}</b></div>
+                <div><span className="dim">{t.pqKey} (v{state.pqVersion ?? 1})</span><b className="mono" style={{ fontSize: 13 }}>{state.pqPublicKeyFingerprint ? `${state.pqPublicKeyFingerprint.slice(0, 16)}…` : "—"}</b></div>
               </div>
               <div className="table-wrap" style={{ marginTop: 12 }}>
                 <table>
@@ -704,6 +937,7 @@ export default function Home() {
                     <tr>
                       <th>{t.thProvider}</th>
                       <th>{t.thStatus}</th>
+                      <th>{t.thAmount}</th>
                       <th>{t.thServed}</th>
                       <th>{t.thBreached}</th>
                       <th>{t.thBond}</th>
@@ -713,25 +947,29 @@ export default function Home() {
                     </tr>
                   </thead>
                   <tbody>
-                    {Object.entries(state.providers || {}).map(([k, v]) => (
-                      <tr key={k}>
-                        <td>{k}</td>
-                        <td><span className={v.onchain?.paused ? "pill-bad" : "pill-ok"}>{v.onchain?.paused ? t.pausedLabel : t.activeLabel}</span></td>
-                        <td>{v.onchain?.served}</td>
-                        <td>{v.onchain?.breached}</td>
-                        <td className="mono">{(Number(v.onchain?.bond ?? 0) / 1e7).toFixed(2)} XLM</td>
-                        <td className="mono dim">{(Number(v.onchain?.encumbered ?? 0) / 1e7).toFixed(2)} XLM</td>
-                        <td className="mono">{v.promo ? `${(Number(v.promo.pool ?? 0) / 1e7).toFixed(2)} XLM` : "—"}</td>
-                        <td className="mono">{v.onchain?.max_latency_ms} ms</td>
-                      </tr>
-                    ))}
+                    {Object.entries(state.providers || {}).map(([k, v]) => {
+                      const paused = Boolean(v.onchain?.paused || v.onchain?.self_paused);
+                      return (
+                        <tr key={k}>
+                          <td>{k}</td>
+                          <td><span className={paused ? "pill-bad" : "pill-ok"}>{paused ? t.pausedLabel : t.activeLabel}</span></td>
+                          <td className="mono">{v.onchain?.price ? `${(Number(v.onchain.price) / 1e7).toFixed(2)} XLM` : "—"}</td>
+                          <td>{v.onchain?.served ?? 0}</td>
+                          <td>{v.onchain?.breached ?? 0}</td>
+                          <td className="mono">{(Number(v.onchain?.bond ?? 0) / 1e7).toFixed(2)} XLM</td>
+                          <td className="mono dim">{(Number(v.onchain?.encumbered ?? 0) / 1e7).toFixed(2)} XLM</td>
+                          <td className="mono">{v.promo ? `${(Number(v.promo.pool ?? 0) / 1e7).toFixed(2)} XLM` : "—"}</td>
+                          <td className="mono">{v.onchain?.max_latency_ms != null ? `${v.onchain.max_latency_ms} ms` : "—"}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
               <p className="dim contract-line" style={{ fontSize: 13 }}>
                 <span>{t.contractLabel}: <a className="mono" href={state.explorer} target="_blank" rel="noreferrer">{state.contract}</a></span>
                 {state.contract && (
-                  <button className="ghost sm-btn" onClick={() => copyText("contract", state.contract!)}>
+                  <button className="ghost sm-btn" onClick={() => void copyText("contract", state.contract!)}>
                     {copiedId === "contract" ? t.copied : t.copy}
                   </button>
                 )}
@@ -754,21 +992,21 @@ export default function Home() {
             <div className="eco-box">
               <div className="eco-box-head">
                 <span className="mono">{t.ecoCurl}</span>
-                <button className="ghost sm-btn" onClick={() => copyText("curl", CURL_402_SNIPPET)}>{copiedId === "curl" ? t.copied : t.copy}</button>
+                <button className="ghost sm-btn" onClick={() => void copyText("curl", CURL_402_SNIPPET)}>{copiedId === "curl" ? t.copied : t.copy}</button>
               </div>
               <pre className="json mono">{CURL_402_SNIPPET}</pre>
             </div>
             <div className="eco-box">
               <div className="eco-box-head">
                 <span className="mono">{t.ecoSdk}</span>
-                <button className="ghost sm-btn" onClick={() => copyText("sdk", SDK_SNIPPET)}>{copiedId === "sdk" ? t.copied : t.copy}</button>
+                <button className="ghost sm-btn" onClick={() => void copyText("sdk", SDK_SNIPPET)}>{copiedId === "sdk" ? t.copied : t.copy}</button>
               </div>
               <pre className="json mono">{SDK_SNIPPET}</pre>
             </div>
             <div className="eco-box">
               <div className="eco-box-head">
                 <span className="mono">{t.ecoMcp}</span>
-                <button className="ghost sm-btn" onClick={() => copyText("mcp", MCP_SNIPPET)}>{copiedId === "mcp" ? t.copied : t.copy}</button>
+                <button className="ghost sm-btn" onClick={() => void copyText("mcp", MCP_SNIPPET)}>{copiedId === "mcp" ? t.copied : t.copy}</button>
               </div>
               <pre className="json mono">{MCP_SNIPPET}</pre>
             </div>
@@ -776,7 +1014,13 @@ export default function Home() {
         </div>
       </main>
 
-      <footer>{t.footer}</footer>
+      <footer>
+        {t.footer.split("github.com/garib7/vericall-stellar-p30")[0]}
+        <a href="https://github.com/garib7/vericall-stellar-p30" target="_blank" rel="noreferrer">
+          github.com/garib7/vericall-stellar-p30
+        </a>
+        {t.footer.split("github.com/garib7/vericall-stellar-p30")[1] || ""}
+      </footer>
     </div>
   );
 }

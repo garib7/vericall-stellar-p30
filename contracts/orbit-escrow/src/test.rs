@@ -1,6 +1,7 @@
 use super::*;
 use ml_dsa::{MlDsa44, SigningKey};
-use soroban_sdk::testutils::{Address as _, Ledger};
+use soroban_sdk::testutils::{Address as _, AuthorizedFunction, Ledger};
+use soroban_sdk::{IntoVal, Symbol};
 
 const CTX: &[u8] = b"orbit-v2";
 
@@ -76,13 +77,18 @@ fn happy_path_pays_provider() {
 }
 
 #[test]
-fn sla_breach_refunds_and_slashes_bond() {
+fn sla_breach_refunds_via_claimable_and_slashes_bond() {
     let x = setup();
     let pay_before = x.tok.balance(&x.payer);
     let id = open(&x);
     let sig = att(&x, id, 9000, true);
     assert_eq!(x.c.settle(&id, &h(&x.env, 2), &9000, &true, &sig), State::Refunded);
+    // A-18: Credited to Claimable (pull-over-push) until claim() is invoked
+    assert_eq!(x.c.claimable(&x.payer), 15_000_000);
+    assert_eq!(x.c.claim(&x.payer), 15_000_000);
+    assert_eq!(x.c.claimable(&x.payer), 0);
     assert_eq!(x.tok.balance(&x.payer), pay_before + 10_000_000);
+    assert_eq!(x.c.try_claim(&x.payer), Err(Ok(Error::BadParams)));
     let p = x.c.provider(&x.prov).unwrap();
     assert_eq!(p.bond, 40_000_000);
     assert_eq!(p.encumbered, 0);
@@ -95,6 +101,7 @@ fn error_outcome_refunds() {
     let id = open(&x);
     let sig = att(&x, id, 100, false);
     assert_eq!(x.c.settle(&id, &h(&x.env, 2), &100, &false, &sig), State::Refunded);
+    assert_eq!(x.c.claimable(&x.payer), 15_000_000);
 }
 
 #[test]
@@ -143,6 +150,8 @@ fn reclaim_only_after_expiry() {
     assert!(x.c.try_reclaim(&id).is_err());
     x.env.ledger().with_mut(|l| l.sequence_number += 101);
     x.c.reclaim(&id);
+    assert_eq!(x.c.claimable(&x.payer), 5_000_000);
+    assert_eq!(x.c.claim(&x.payer), 5_000_000);
     assert_eq!(x.tok.balance(&x.payer), before);
     assert!(x.c.try_reclaim(&id).is_err());
 }
@@ -193,10 +202,12 @@ fn constructor_initializes_state_atomically() {
     let x = setup();
     assert_eq!(x.c.next_id(), 1);
     assert_eq!(x.c.pq_version(), 1);
+    assert!(x.c.pq_key_active(&1));
+    assert_eq!(x.c.treasury(), 0);
     assert_eq!(x.c.budget(&x.payer), 0);
 }
 
-// --- Security Audit v2, v2.1 & v2.2 Adversarial Tests ---
+// --- Security Audit v2, v2.1, v2.2 & v2.3 Adversarial Tests ---
 
 #[test]
 fn audit1_paused_provider_cannot_self_unpause() {
@@ -316,9 +327,10 @@ fn audit8_withdraw_promo_and_sponsored_max_price_guard() {
     let stranger = Address::generate(&x.env);
     x.c.fund_promo(&x.prov, &x.prov, &10_000_000, &1);
 
-    x.c.register_provider(&x.prov, &20_000_000, &1000, &0);
+    // Bump bond to 100M so 50% sponsored cap (50M) covers 2x 20M (40M) and PriceSlippage triggers directly
+    x.c.register_provider(&x.prov, &20_000_000, &1000, &50_000_000);
     assert_eq!(
-        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000),
+        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000),
         Err(Ok(Error::PriceSlippage))
     );
 
@@ -342,6 +354,7 @@ fn audit9_reclaim_releases_encumbered_bond() {
     x.env.ledger().with_mut(|l| l.sequence_number += 101);
     x.c.reclaim(&id);
     assert_eq!(x.c.provider(&x.prov).unwrap().encumbered, 0);
+    assert_eq!(x.c.claimable(&x.payer), 5_000_000);
 }
 
 #[test]
@@ -355,52 +368,44 @@ fn audit10_budget_getter_reflects_onchain_cap() {
 }
 
 #[test]
-fn audit11_withdraw_promo_blocks_admin_theft_and_slashed_recovery() {
+fn audit11_treasury_permanently_isolates_sponsored_slashes() {
     let x = setup();
     let newcomer = Address::generate(&x.env);
-    // Admin deposits 10M, provider deposits 10M -> completely isolated buckets
     x.c.fund_promo(&x.admin, &x.prov, &10_000_000, &2);
     x.c.fund_promo(&x.prov, &x.prov, &10_000_000, &2);
 
-    // Provider CANNOT withdraw admin's 10M
+    // Cross-sponsor withdrawal blocked
     assert_eq!(
         x.c.try_withdraw_promo(&x.prov, &x.prov, &11_000_000),
         Err(Ok(Error::BadParams))
     );
-    // Admin CANNOT withdraw provider's 10M
     assert_eq!(
         x.c.try_withdraw_promo(&x.admin, &x.prov, &11_000_000),
         Err(Ok(Error::BadParams))
     );
 
-    // Sponsored call draws 5M from provider_pool (leaving provider_pool = 5M)
-    let id = x.c.lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000);
-    // Provider breaches SLA -> 10M slashed from bond + 5M call = 15M goes into non-withdrawable slashed_pool
+    // Sponsored call draws 5M from provider_pool
+    let id = x.c.lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000);
+    // Breach -> 5M from_provider + 10M slash = 15M goes PERMANENTLY to global Treasury
     let sig = att(&x, id, 9000, true);
     assert_eq!(x.c.settle(&id, &h(&x.env, 2), &9000, &true, &sig), State::Refunded);
 
     let pr = x.c.promo(&x.prov).unwrap();
     assert_eq!(pr.provider_pool, 5_000_000);
     assert_eq!(pr.admin_pool, 10_000_000);
-    assert_eq!(pr.slashed_pool, 15_000_000);
-    assert_eq!(pr.pool, 30_000_000);
+    assert_eq!(pr.pool, 15_000_000);
+    assert_eq!(x.c.treasury(), 15_000_000);
 
-    // Breaching provider CANNOT recover 1 stroop of slashed_pool
+    // Provider CANNOT recover slashed funds via withdraw_promo OR via a 2nd sponsored call!
     assert_eq!(
         x.c.try_withdraw_promo(&x.prov, &x.prov, &5_000_001),
         Err(Ok(Error::BadParams))
     );
-    // Admin ALSO cannot withdraw slashed_pool
-    assert_eq!(
-        x.c.try_withdraw_promo(&x.admin, &x.prov, &10_000_001),
-        Err(Ok(Error::BadParams))
-    );
-    // Each sponsor can withdraw strictly their own untouched deposit
-    x.c.withdraw_promo(&x.prov, &x.prov, &5_000_000);
-    x.c.withdraw_promo(&x.admin, &x.prov, &10_000_000);
-    let after = x.c.promo(&x.prov).unwrap();
-    assert_eq!(after.pool, 15_000_000);
-    assert_eq!(after.slashed_pool, 15_000_000);
+    // Even if admin withdraws treasury to an independent recipient, provider stays slashed
+    let independent = Address::generate(&x.env);
+    assert_eq!(x.c.withdraw_treasury(&independent, &15_000_000), 0);
+    assert_eq!(x.tok.balance(&independent), 15_000_000);
+    assert_eq!(x.c.treasury(), 0);
 }
 
 #[test]
@@ -409,7 +414,6 @@ fn audit12_prelock_sla_frontrun_rejected_by_max_latency() {
     let newcomer = Address::generate(&x.env);
     x.c.fund_promo(&x.prov, &x.prov, &10_000_000, &2);
 
-    // Malicious provider weakens SLA from 1000 ms to 30,000 ms right before lock
     x.c.register_provider(&x.prov, &5_000_000, &30_000, &0);
 
     assert_eq!(
@@ -417,38 +421,37 @@ fn audit12_prelock_sla_frontrun_rejected_by_max_latency() {
         Err(Ok(Error::SlaSlippage))
     );
     assert_eq!(
-        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000),
+        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &25, &5_000_000, &1000),
         Err(Ok(Error::SlaSlippage))
     );
 }
 
 #[test]
-fn audit13_timeout_bounds_enforced_min_and_max() {
+fn audit13_timeout_bounds_enforced_dynamic_and_sponsored_cap() {
     let x = setup();
     let newcomer = Address::generate(&x.env);
     x.c.fund_promo(&x.prov, &x.prov, &10_000_000, &2);
 
-    // Too short (< 12 ledgers) blocked on lock & lock_sponsored
+    // For max_latency_ms = 1000ms, dynamic min_timeout = 12 + ceil(1000/4000) = 13
     assert_eq!(
-        x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &1, &5_000_000, &1000),
+        x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &12, &5_000_000, &1000),
         Err(Ok(Error::BadParams))
     );
     assert_eq!(
-        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &11, &5_000_000, &1000),
+        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &12, &5_000_000, &1000),
         Err(Ok(Error::BadParams))
     );
-    // Too long (> 360 ledgers) blocked on lock & lock_sponsored
+    // Paid max = 360; Sponsored max = 36
     assert_eq!(
         x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &361, &5_000_000, &1000),
         Err(Ok(Error::BadParams))
     );
     assert_eq!(
-        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &17_280, &5_000_000, &1000),
+        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &37, &5_000_000, &1000),
         Err(Ok(Error::BadParams))
     );
-    // Boundaries 12 and 360 succeed
-    assert!(x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &12, &5_000_000, &1000).is_ok());
-    assert!(x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &360, &5_000_000, &1000).is_ok());
+    assert!(x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &13, &5_000_000, &1000).is_ok());
+    assert!(x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &36, &5_000_000, &1000).is_ok());
 }
 
 #[test]
@@ -464,11 +467,9 @@ fn audit14_rotate_pq_key_preserves_inflight_escrows() {
     let id_new = open(&x);
     assert_eq!(x.c.escrow(&id_new).unwrap().pq_key_version, 2);
 
-    // In-flight escrow #1 still settles cleanly with v1 key
     let sig_old = att(&x, id_old, 200, true);
     assert_eq!(x.c.settle(&id_old, &h(&x.env, 2), &200, &true, &sig_old), State::Released);
 
-    // New escrow #2 rejects v1 key and settles cleanly with v2 key
     let bad_old_sig = att(&x, id_new, 200, true);
     assert!(x.c.try_settle(&id_new, &h(&x.env, 2), &200, &true, &bad_old_sig).is_err());
 
@@ -484,15 +485,19 @@ fn audit15_sponsored_reclaim_restores_exact_sponsor_bucket() {
     x.c.fund_promo(&x.admin, &x.prov, &10_000_000, &2);
 
     let id = x.c.lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000);
-    assert_eq!(x.c.promo(&x.prov).unwrap().admin_pool, 5_000_000);
+    let mid = x.c.promo(&x.prov).unwrap();
+    assert_eq!(mid.admin_pool, 5_000_000);
+    assert_eq!(mid.admin_encumbered, 5_000_000);
 
     x.env.ledger().with_mut(|l| l.sequence_number += 21);
     x.c.reclaim(&id);
 
     let pr = x.c.promo(&x.prov).unwrap();
     assert_eq!(pr.admin_pool, 10_000_000);
+    assert_eq!(pr.admin_encumbered, 0);
     assert_eq!(pr.pool, 10_000_000);
     assert_eq!(x.c.provider(&x.prov).unwrap().encumbered, 0);
+    assert_eq!(x.c.provider(&x.prov).unwrap().sponsored_encumbered, 0);
 }
 
 #[test]
@@ -504,7 +509,7 @@ fn audit16_self_dealing_payer_equals_provider_rejected() {
         Err(Ok(Error::BadParams))
     );
     assert_eq!(
-        x.c.try_lock_sponsored(&x.prov, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000),
+        x.c.try_lock_sponsored(&x.prov, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000),
         Err(Ok(Error::BadParams))
     );
 }
@@ -516,7 +521,6 @@ fn audit17_settle_and_reclaim_allowed_while_provider_paused() {
     let id2 = open(&x);
     x.c.set_paused(&x.prov, &true);
 
-    // Existing open escrows can still settle (including slashing) and reclaim while paused
     let sig1 = att(&x, id1, 9000, true);
     assert_eq!(x.c.settle(&id1, &h(&x.env, 2), &9000, &true, &sig1), State::Refunded);
 
@@ -534,6 +538,212 @@ fn audit18_register_provider_latency_cap_enforced() {
     );
 }
 
+#[test]
+fn audit19_admin_promo_price_and_sla_cap_blocks_inflation_drain() {
+    let x = setup();
+    let sybil = Address::generate(&x.env);
+    x.c.fund_promo(&x.admin, &x.prov, &20_000_000, &1);
+
+    // Provider inflates price 4x -> blocked against admin_pool!
+    x.c.register_provider(&x.prov, &20_000_000, &1000, &50_000_000);
+    assert_eq!(
+        x.c.try_lock_sponsored(&sybil, &x.prov, &h(&x.env, 1), &20, &20_000_000, &1000),
+        Err(Ok(Error::PriceSlippage))
+    );
+
+    // Provider restores price but weakens SLA -> blocked against admin_pool!
+    x.c.register_provider(&x.prov, &5_000_000, &10_000, &0);
+    assert_eq!(
+        x.c.try_lock_sponsored(&sybil, &x.prov, &h(&x.env, 1), &20, &5_000_000, &10_000),
+        Err(Ok(Error::SlaSlippage))
+    );
+}
+
+#[test]
+fn audit20_admin_promo_per_wallet_locked_while_inflight() {
+    let x = setup();
+    let u1 = Address::generate(&x.env);
+    x.c.fund_promo(&x.admin, &x.prov, &5_000_000, &1);
+
+    // u1 locks the entire admin_pool so admin_pool == 0, but admin_encumbered == 5M
+    let _id = x.c.lock_sponsored(&u1, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000);
+    assert_eq!(x.c.promo(&x.prov).unwrap().admin_pool, 0);
+    assert_eq!(x.c.promo(&x.prov).unwrap().admin_encumbered, 5_000_000);
+
+    // Provider deposits 1 stroop trying to hijack per_wallet = u32::MAX -> blocked by admin_encumbered > 0
+    let pr = x.c.fund_promo(&x.prov, &x.prov, &1, &u32::MAX);
+    assert_eq!(pr.per_wallet, 1);
+}
+
+#[test]
+fn audit21_sponsored_breach_restores_admin_principal_and_quota() {
+    let x = setup();
+    let newcomer = Address::generate(&x.env);
+    x.c.fund_promo(&x.admin, &x.prov, &10_000_000, &1);
+
+    let id = x.c.lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000);
+    assert_eq!(x.c.promo_used(&newcomer, &x.prov), 1);
+
+    let sig = att(&x, id, 9000, true);
+    assert_eq!(x.c.settle(&id, &h(&x.env, 2), &9000, &true, &sig), State::Refunded);
+
+    // Admin's 5M principal returns to admin_pool; 10M slash goes to Treasury; newcomer's quota restored
+    let pr = x.c.promo(&x.prov).unwrap();
+    assert_eq!(pr.admin_pool, 10_000_000);
+    assert_eq!(pr.admin_encumbered, 0);
+    assert_eq!(x.c.treasury(), 10_000_000);
+    assert_eq!(x.c.promo_used(&newcomer, &x.prov), 0);
+}
+
+#[test]
+fn audit22_sponsored_encumbrance_cap_and_disable_toggle() {
+    let x = setup();
+    let u1 = Address::generate(&x.env);
+    let u2 = Address::generate(&x.env);
+    let u3 = Address::generate(&x.env);
+    // Provider bond = 50M; 50% cap = 25M; each sponsored lock encumbers 10M -> max 2 concurrent
+    x.c.fund_promo(&x.prov, &x.prov, &30_000_000, &1);
+    let _id1 = x.c.lock_sponsored(&u1, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000);
+    let _id2 = x.c.lock_sponsored(&u2, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000);
+    assert_eq!(
+        x.c.try_lock_sponsored(&u3, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000),
+        Err(Ok(Error::BondTooLow))
+    );
+    // Paid call still succeeds because 30M bond remains unencumbered!
+    assert!(x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000).is_ok());
+
+    // Provider disables sponsored calls without halting paid calls
+    x.c.set_sponsored_enabled(&x.prov, &false);
+    assert_eq!(
+        x.c.try_lock_sponsored(&u3, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000),
+        Err(Ok(Error::SponsoredDisabled))
+    );
+}
+
+#[test]
+fn audit23_revoke_pq_key_blocks_compromised_settlement() {
+    let x = setup();
+    let id_open = open(&x);
+    let (_, pk2) = keygen(&x.env, 77);
+    assert_eq!(x.c.rotate_pq_key(&pk2), 2);
+    x.c.revoke_pq_key(&1);
+    assert!(!x.c.pq_key_active(&1));
+    assert!(x.c.pq_key_active(&2));
+
+    let sig_v1 = att(&x, id_open, 9000, true);
+    assert_eq!(
+        x.c.try_settle(&id_open, &h(&x.env, 2), &9000, &true, &sig_v1),
+        Err(Ok(Error::PqKeyRevoked))
+    );
+    // Unwinds safely via reclaim after expiry
+    x.env.ledger().with_mut(|l| l.sequence_number += 101);
+    x.c.reclaim(&id_open);
+    assert_eq!(x.c.claimable(&x.payer), 5_000_000);
+}
+
+#[test]
+fn audit24_dynamic_min_timeout_for_60s_sla() {
+    let x = setup();
+    x.c.register_provider(&x.prov, &5_000_000, &60_000, &0);
+    // 60_000ms -> 12 + ceil(60_000 / 4_000) = 27
+    assert_eq!(
+        x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &26, &5_000_000, &60_000),
+        Err(Ok(Error::BadParams))
+    );
+    assert!(x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &27, &5_000_000, &60_000).is_ok());
+}
+
+#[test]
+fn audit25_self_paused_allows_clean_exit_without_overriding_admin() {
+    let x = setup();
+    x.c.set_self_paused(&x.prov, &true);
+    assert_eq!(
+        x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000),
+        Err(Ok(Error::Paused))
+    );
+    // Cleanly withdraw 100% of unencumbered bond
+    assert_eq!(x.c.withdraw_bond(&x.prov, &50_000_000), 0);
+
+    // If admin also pauses, self-unpause CANNOT re-enable provider
+    x.c.top_up_bond(&x.prov, &10_000_000);
+    x.c.set_paused(&x.prov, &true);
+    x.c.set_self_paused(&x.prov, &false);
+    assert_eq!(
+        x.c.try_lock(&x.payer, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000),
+        Err(Ok(Error::Paused))
+    );
+}
+
+#[test]
+fn audit26_two_step_admin_transfer() {
+    let x = setup();
+    let new_admin = Address::generate(&x.env);
+    x.c.propose_admin(&new_admin);
+    assert_eq!(x.c.accept_admin(), new_admin);
+    let (_, pk2) = keygen(&x.env, 88);
+    assert_eq!(x.c.rotate_pq_key(&pk2), 2);
+}
+
+#[test]
+fn audit27_explicit_auth_verification() {
+    let x = setup();
+
+    // Admin-only kill-switch
+    x.c.set_paused(&x.prov, &true);
+    let auths = x.env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, x.admin);
+    assert_eq!(
+        auths[0].1.function,
+        AuthorizedFunction::Contract((
+            x.c.address.clone(),
+            Symbol::new(&x.env, "set_paused"),
+            (x.prov.clone(), true).into_val(&x.env),
+        ))
+    );
+
+    // Provider-only self_paused & sponsored toggle
+    x.c.set_self_paused(&x.prov, &true);
+    let auths2 = x.env.auths();
+    assert_eq!(auths2.len(), 1);
+    assert_eq!(auths2[0].0, x.prov);
+    assert_eq!(
+        auths2[0].1.function,
+        AuthorizedFunction::Contract((
+            x.c.address.clone(),
+            Symbol::new(&x.env, "set_self_paused"),
+            (x.prov.clone(), true).into_val(&x.env),
+        ))
+    );
+
+    x.c.set_sponsored_enabled(&x.prov, &false);
+    let auths3 = x.env.auths();
+    assert_eq!(auths3.len(), 1);
+    assert_eq!(auths3[0].0, x.prov);
+    assert_eq!(
+        auths3[0].1.function,
+        AuthorizedFunction::Contract((
+            x.c.address.clone(),
+            Symbol::new(&x.env, "set_sponsored_enabled"),
+            (x.prov.clone(), false).into_val(&x.env),
+        ))
+    );
+
+    // Admin-only revoke_pq_key
+    x.c.revoke_pq_key(&1);
+    let auths4 = x.env.auths();
+    assert_eq!(auths4.len(), 1);
+    assert_eq!(auths4[0].0, x.admin);
+    assert_eq!(
+        auths4[0].1.function,
+        AuthorizedFunction::Contract((
+            x.c.address.clone(),
+            Symbol::new(&x.env, "revoke_pq_key"),
+            (1u32,).into_val(&x.env),
+        ))
+    );
+}
+
 // --- Sponsored Free-Trial Pool Tests ---
 
 #[test]
@@ -542,12 +752,12 @@ fn promo_sponsored_call_happy_path_and_per_wallet_limit() {
     let newcomer = Address::generate(&x.env);
     x.c.fund_promo(&x.prov, &x.prov, &10_000_000, &1);
 
-    let id = x.c.lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000);
+    let id = x.c.lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000);
     assert_eq!(x.c.promo_used(&newcomer, &x.prov), 1);
     assert_eq!(x.c.promo(&x.prov).unwrap().pool, 5_000_000);
 
     assert_eq!(
-        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000),
+        x.c.try_lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000),
         Err(Ok(Error::PromoLimitReached))
     );
 
@@ -558,12 +768,12 @@ fn promo_sponsored_call_happy_path_and_per_wallet_limit() {
 }
 
 #[test]
-fn promo_breach_replenishes_pool_anti_sybil() {
+fn promo_breach_routes_to_treasury_anti_sybil() {
     let x = setup();
     let newcomer = Address::generate(&x.env);
     x.c.fund_promo(&x.prov, &x.prov, &10_000_000, &1);
 
-    let id = x.c.lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000);
+    let id = x.c.lock_sponsored(&newcomer, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000);
     assert_eq!(x.c.promo(&x.prov).unwrap().pool, 5_000_000);
 
     let sig = att(&x, id, 9000, true);
@@ -572,9 +782,10 @@ fn promo_breach_replenishes_pool_anti_sybil() {
     assert_eq!(x.tok.balance(&newcomer), 0);
     assert_eq!(x.c.provider(&x.prov).unwrap().bond, 40_000_000);
     assert_eq!(x.c.provider(&x.prov).unwrap().encumbered, 0);
+    assert_eq!(x.c.provider(&x.prov).unwrap().sponsored_encumbered, 0);
+    assert_eq!(x.c.treasury(), 15_000_000);
     let pr = x.c.promo(&x.prov).unwrap();
-    assert_eq!(pr.pool, 20_000_000);
-    assert_eq!(pr.slashed_pool, 15_000_000);
+    assert_eq!(pr.pool, 5_000_000);
     assert_eq!(pr.provider_pool, 5_000_000);
 }
 
@@ -584,9 +795,9 @@ fn promo_exhausted_blocks_calls() {
     let u1 = Address::generate(&x.env);
     let u2 = Address::generate(&x.env);
     x.c.fund_promo(&x.prov, &x.prov, &5_000_000, &1);
-    assert!(x.c.try_lock_sponsored(&u1, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000).is_ok());
+    assert!(x.c.try_lock_sponsored(&u1, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000).is_ok());
     assert_eq!(
-        x.c.try_lock_sponsored(&u2, &x.prov, &h(&x.env, 1), &100, &5_000_000, &1000),
+        x.c.try_lock_sponsored(&u2, &x.prov, &h(&x.env, 1), &20, &5_000_000, &1000),
         Err(Ok(Error::PromoExhausted))
     );
 }

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { Keypair } from "@stellar/stellar-sdk";
 import { explainContractError, explorerTx, invoke, ledgerNow, read, sc, xlmBalance } from "@/lib/chain";
-import { checkRateLimit, requireJsonContentType } from "@/lib/http";
+import { checkRateLimit, parseJsonBody, requireJsonContentType } from "@/lib/http";
 import { attestationMessage, hex, sha256, signAttestation } from "@/lib/pq";
 import { DEFAULT_MAX_BYTES, assertSafeHttpsUrl, getDotField, pinnedHttpsGet } from "@/lib/ssrf";
 
@@ -11,13 +11,18 @@ export const maxDuration = 60;
 
 const FIELD_RE = /^[a-zA-Z0-9_.-]{1,128}$/;
 
+type OnchainProvider = {
+  price: bigint | number | string;
+  max_latency_ms: number;
+};
+
 export async function POST(req: Request) {
   const ctErr = requireJsonContentType(req);
   if (ctErr) return ctErr;
   const rlErr = checkRateLimit(req, "custom-api", 15, 60_000);
   if (rlErr) return rlErr;
 
-  const body = await req.json().catch(() => ({}));
+  const body = await parseJsonBody(req);
   const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
   const rawFields: string[] = Array.isArray(body.requiredFields)
     ? body.requiredFields.map((x: unknown) => String(x).trim()).filter(Boolean).slice(0, 10)
@@ -25,7 +30,6 @@ export async function POST(req: Request) {
       ? body.requiredFields.split(",").map((x: string) => x.trim()).filter(Boolean).slice(0, 10)
       : [];
 
-  // Audit M-2 fix: bound field length, depth, and character set
   for (const f of rawFields) {
     if (!FIELD_RE.test(f) || f.split(".").length > 8) {
       return NextResponse.json(
@@ -45,18 +49,19 @@ export async function POST(req: Request) {
 
   const secret = process.env.ORBIT_AGENT_SECRET;
   const provider = process.env.NEXT_PUBLIC_CUSTOM_PROVIDER || process.env.NEXT_PUBLIC_ORACLE_PROVIDER;
-  const maxPrice = process.env.NEXT_PUBLIC_CUSTOM_PROVIDER ? 2_500_000 : 5_000_000;
-  const maxLatencyMs = process.env.NEXT_PUBLIC_CUSTOM_PROVIDER ? 5000 : 3500;
   if (!secret || !provider) return NextResponse.json({ error: "server not configured" }, { status: 500 });
   const agent = Keypair.fromSecret(secret);
   const steps: { step: string; tx?: string; url?: string; detail?: string }[] = [];
 
   try {
+    const onchainProv = (await read("provider", [sc.addr(provider)])) as OnchainProvider | null;
+    const maxPrice = onchainProv ? BigInt(onchainProv.price) : process.env.NEXT_PUBLIC_CUSTOM_PROVIDER ? 2_500_000n : 5_000_000n;
+    const maxLatencyMs = onchainProv ? Number(onchainProv.max_latency_ms) : 5000;
+
     const before = await xlmBalance(agent.publicKey());
     const nonce = crypto.randomBytes(16).toString("hex");
     const requestHash = sha256(JSON.stringify({ url: target.toString(), requiredFields, ts: Date.now(), nonce }));
 
-    // 1. Lock on-chain with v2.2 max_price + max_latency_ms slippage guards
     const lock = await invoke(agent, "lock", [
       sc.addr(agent.publicKey()),
       sc.addr(provider),
@@ -68,8 +73,6 @@ export async function POST(req: Request) {
     const id = BigInt(lock.value as bigint);
     steps.push({ step: `Escrow #${id} locked (Custom API sandbox)`, tx: lock.hash, url: explorerTx(lock.hash) });
 
-    // 2. Re-validate DNS and connect directly to the validated IP (Audit H-1 fix: eliminates
-    //    DNS-rebinding TOCTOU AND stays inside try/catch so no open escrow is ever stranded).
     const t0 = performance.now();
     let ok = true;
     let note = "HTTP 200 · JSON object · all required fields present";
@@ -96,7 +99,6 @@ export async function POST(req: Request) {
           ok = false;
           note = "Response is not a top-level JSON object";
         } else {
-          // Audit M-2 fix: slice raw response text directly instead of allocating multi-MB pretty-printed JSON
           rawPreview = res.text.slice(0, 600);
           const parsed = json as Record<string, unknown>;
           for (const f of requiredFields) {
@@ -130,12 +132,10 @@ export async function POST(req: Request) {
     const responseHash = sha256(JSON.stringify(responsePayload));
     steps.push({ step: "Custom API verified", detail: `${latencyMs} ms · ${note}` });
 
-    // 3. Sign ORBIT2 contract-bound ML-DSA-44 attestation
     const msg = attestationMessage({ id, requestHash, responseHash, latencyMs, ok });
     const sig = signAttestation(msg);
     steps.push({ step: `ML-DSA-44 signature (${sig.length} B)`, detail: hex(sig).slice(0, 48) + "…" });
 
-    // 4. Settle on-chain
     const st = await invoke(agent, "settle", [
       sc.u64(id),
       sc.bytes(responseHash),
@@ -146,6 +146,15 @@ export async function POST(req: Request) {
     const state = ["Open", "Released", "Refunded", "Reclaimed"][Number(st.value)] ?? String(st.value);
     steps.push({ step: `Settled on-chain → ${state}`, tx: st.hash, url: explorerTx(st.hash) });
 
+    if (state === "Refunded") {
+      try {
+        const cl = await invoke(agent, "claim", [sc.addr(agent.publicKey())]);
+        steps.push({ step: "Refund + 2x slash claimed to wallet", tx: cl.hash, url: explorerTx(cl.hash) });
+      } catch (ce) {
+        steps.push({ step: "Refund credited to on-chain Claimable", detail: (ce as Error).message.slice(0, 140) });
+      }
+    }
+
     const after = await xlmBalance(agent.publicKey());
     const prov = await read("provider", [sc.addr(provider)]);
 
@@ -155,6 +164,7 @@ export async function POST(req: Request) {
       fault: ok ? "none" : "custom-check-failed",
       ok,
       latencyMs,
+      maxLatencyMs,
       state,
       rejected: false,
       lockTx: lock.hash,

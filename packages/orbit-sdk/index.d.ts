@@ -8,6 +8,64 @@ export interface OrbitClientOptions {
   timeoutMs?: number;
 }
 
+export interface OrbitHttpError extends Error {
+  status: number;
+  data: unknown;
+  paymentResponseHeader?: string | null;
+}
+
+export interface OnchainProviderStats {
+  price: string;
+  max_latency_ms: number;
+  bond: string;
+  encumbered: string;
+  sponsored_encumbered?: string;
+  paused: boolean;
+  self_paused?: boolean;
+  sponsored_enabled?: boolean;
+  served: number;
+  breached: number;
+}
+
+export interface OnchainPromoStats {
+  pool: string;
+  admin_pool: string;
+  provider_pool: string;
+  admin_encumbered?: string;
+  admin_max_price?: string;
+  admin_max_latency_ms?: number;
+  per_wallet: number;
+}
+
+export interface StateProviderEntry {
+  address: string;
+  onchain: OnchainProviderStats | null;
+  promo: OnchainPromoStats | null;
+  promoUsed: number;
+}
+
+export interface StateResponse {
+  network: string;
+  protocol: number;
+  version: string;
+  contract: string;
+  explorer: string;
+  ledger: number;
+  nextEscrowId: number;
+  pqVersion: number;
+  pqPublicKeyFingerprint: string;
+  treasuryStroops: string;
+  treasuryXlm: number;
+  agent?: string;
+  agentBalanceXlm?: number;
+  agentBudgetStroops?: string;
+  agentBudgetXlm?: number;
+  promoSubject?: string;
+  claimableStroops?: string;
+  claimableXlm?: number;
+  providers: Record<string, StateProviderEntry>;
+}
+
 export interface X402ProviderEntry {
   address: string;
   priceStroops: string;
@@ -16,10 +74,24 @@ export interface X402ProviderEntry {
   bondXlm: number;
   encumberedXlm?: number;
   paused: boolean;
+  sponsoredEnabled?: boolean;
   served: number;
   breached: number;
   promoPoolXlm: number;
+  adminPoolXlm?: number;
+  providerPoolXlm?: number;
   promoPerWallet: number;
+}
+
+export interface X402AcceptEntry {
+  scheme: string;
+  network: string;
+  asset: string;
+  payTo: string;
+  maxAmountRequired: string;
+  resource: string;
+  maxTimeoutSeconds: number;
+  extra: Record<string, unknown>;
 }
 
 export interface X402Manifest {
@@ -31,8 +103,9 @@ export interface X402Manifest {
   protocolVersion: number;
   rpcUrl: string;
   contractId: string;
+  treasuryXlm?: number;
   asset: { code: string; sac: string; decimals: number; tokenAgnosticSac?: boolean };
-  accepts: unknown[];
+  accepts: X402AcceptEntry[];
   verification: {
     scheme: string;
     cap: string;
@@ -42,6 +115,9 @@ export interface X402Manifest {
     signatureBytes: number;
     publicKeyBytes: number;
     publicKeyFingerprint: string;
+    versionedKeys?: boolean;
+    persistentPqKeys?: boolean;
+    emergencyRevocation?: boolean;
   };
   security: Record<string, unknown>;
   endpoints: Record<string, string>;
@@ -57,25 +133,37 @@ export interface OrbitStep {
   detail?: string;
 }
 
+export interface ProviderBody {
+  provider?: ProviderName;
+  readings: { source: string; value: number | null; error?: string }[];
+  median: number | null;
+  spread: number | null;
+  unit: string;
+  sources_ok?: number;
+  quorum?: number;
+  quality_ok?: boolean;
+  quality_note?: string;
+  fetched_at?: string;
+}
+
 export interface RunResult {
   escrowId: string;
   fault: string;
   provider: string;
   ok: boolean;
   latencyMs: number;
+  maxLatencyMs?: number;
   state: EscrowState | string;
   rejected: boolean;
   lockTx?: string;
   settleTx?: string | null;
   steps: OrbitStep[];
-  data: {
-    readings: { source: string; value: number | null; error?: string }[];
-    median: number | null;
-    spread: number | null;
-    unit: string;
-  };
+  data: ProviderBody;
   customPreview?: string | null;
   agentDeltaStroops: string;
+  callFeeStroops?: string;
+  providerStats?: OnchainProviderStats;
+  promoStats?: OnchainPromoStats;
   ledger?: number;
   error?: string;
 }
@@ -83,8 +171,11 @@ export interface RunResult {
 export interface X402HandshakeResult {
   challengeStatus: number;
   challenge: unknown;
+  paymentRequiredHeader: string | null;
+  wwwAuthenticate: string | null;
   responseStatus: number;
-  data: RunResult["data"];
+  paymentResponseHeader: string | null;
+  data: ProviderBody;
   receipt: {
     x402Version: number;
     scheme: string;
@@ -94,6 +185,7 @@ export interface X402HandshakeResult {
     latencyMs: number;
     lockTx: string;
     settleTx: string;
+    claimTx?: string;
     explorerUrl: string;
     sigPrefix: string;
   };
@@ -147,7 +239,24 @@ export interface ReclaimResult {
   ok: boolean;
   tx?: string;
   url?: string;
+  claimTx?: string;
+  claimUrl?: string;
+  remainingLedgers?: number;
+  amountStroops?: string;
+  sponsored?: boolean;
   error?: string;
+}
+
+export interface PrepareWalletLockResult {
+  xdr: string;
+  networkPassphrase: string;
+  requestHashHex: string;
+  prepareToken: string;
+  provider: ProviderName;
+  maxPriceStroops: string;
+  maxLatencyMs: number;
+  timeoutLedgers: number;
+  sponsored: boolean;
 }
 
 export declare const DEFAULT_BASE_URL: string;
@@ -158,17 +267,30 @@ export declare class OrbitClient {
   timeoutMs: number;
   constructor(options?: OrbitClientOptions);
   discover(): Promise<X402Manifest>;
-  getState(payer?: string): Promise<Record<string, unknown>>;
+  getState(payer?: string): Promise<StateResponse>;
   getEscrows(limit?: number): Promise<EscrowsResponse>;
   fetchWith402(provider?: ProviderName, paymentHeader?: string): Promise<X402HandshakeResult>;
-  runScenario(provider: ProviderName, fault?: FaultMode): Promise<RunResult>;
-  callCustomApi(url: string, requiredFields?: string[] | string): Promise<RunResult>;
+  runScenario(provider: "oracle", fault?: "none" | "slow" | "forge"): Promise<RunResult>;
+  runScenario(provider: "weather", fault?: FaultMode): Promise<RunResult>;
+  callCustomApi(url: string, requiredFields?: string[] | string | null): Promise<RunResult>;
   runSponsored(provider: ProviderName): Promise<RunResult>;
   testBudgetGuard(perCallMaxXlm?: number): Promise<ControlResult>;
   testKillSwitch(provider?: ProviderName): Promise<ControlResult>;
   setBudget(perCallMaxXlm: number, adminToken?: string): Promise<ControlResult>;
   setPaused(provider: ProviderName, paused: boolean, adminToken?: string): Promise<ControlResult>;
   reclaim(id: string | number | bigint): Promise<ReclaimResult>;
+  prepareWalletLock(params: {
+    payer: string;
+    provider: ProviderName;
+    sponsored?: boolean;
+    maxPriceStroops?: string;
+    maxLatencyMs?: number;
+  }): Promise<PrepareWalletLockResult>;
+  completeWalletLock(params: {
+    signedXdr: string;
+    requestHashHex: string;
+    prepareToken?: string;
+  }): Promise<RunResult>;
 }
 
 export declare function createOrbitClient(options?: OrbitClientOptions): OrbitClient;

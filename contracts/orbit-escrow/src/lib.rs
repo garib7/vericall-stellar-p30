@@ -1,20 +1,27 @@
 #![no_std]
-//! Orbit Escrow v2.2 — Hardened, SLA-bonded pay-per-call escrow for AI agents on Stellar Protocol 30.
+//! Orbit Escrow v2.3 — Hardened, SLA-bonded pay-per-call escrow for AI agents on Stellar Protocol 30.
 //!
 //! * Deployed atomically via `__constructor` (eliminates deploy-time init front-running).
+//! * Two-step admin transfer (`propose_admin` / `accept_admin`).
 //! * Payer locks `price` with BOTH `max_price` AND `max_latency_ms` slippage guards
-//!   (blocks both pre-lock price and pre-lock SLA front-running), or uses a provider-sponsored
-//!   free trial (`lock_sponsored`) from a sponsor-isolated, anti-Sybil promo pool.
-//! * `Promo` separates `admin_pool`, `provider_pool`, and non-withdrawable `slashed_pool` so
-//!   providers can neither steal admin promo funds nor recover slashed bonds via `withdraw_promo()`.
-//! * `Provider.encumbered` reserves `2 * price` per open escrow so concurrent calls cannot
-//!   over-leverage a provider's bond.
-//! * `Escrow` snapshots `max_latency_ms` AND `pq_key_version` at lock time so retroactive SLA
-//!   edits cannot evade breach penalties and `rotate_pq_key()` never disrupts in-flight escrows.
-//! * `timeout_ledgers` is strictly bounded (`12..=360` ledgers, ~1–30 min) to prevent both
-//!   1-ledger free API extraction and 24-hour zero-cost bond encumbrance DoS.
-//! * Verifier signs the call outcome with NIST FIPS 204 `ML-DSA-44` verified natively on-chain
-//!   via Stellar Protocol 30 CAP-0087 (`env.crypto().ml_dsa_44_verify`).
+//!   (blocks pre-lock price and SLA front-running), or uses a provider-sponsored free trial
+//!   (`lock_sponsored`) from a sponsor-isolated, anti-Sybil promo pool.
+//! * A-16 (F-01/F-07/F-09): Breached sponsored calls refund `admin_pool` principal back to
+//!   `admin_pool` and route `from_provider + 2x slash` permanently to global `Key::Treasury`
+//!   (breaching providers can NEVER recover slashed bonds via `withdraw_promo` or `lock_sponsored`).
+//!   Admin promo deposits pin `admin_max_price` and `admin_max_latency_ms`, and providers cannot
+//!   overwrite `per_wallet` while `admin_pool > 0 || admin_encumbered > 0`.
+//! * A-17 (F-02/F-10): Sponsored calls are capped at <= 50% of provider bond (`sponsored_encumbered`),
+//!   bounded to `MAX_SPONSORED_TIMEOUT_LEDGERS = 36`, toggleable via `set_sponsored_enabled`,
+//!   and refund `PromoUsed` quota on verified SLA breaches.
+//! * A-18 (F-03): Pull-over-push credits (`Key::Claimable` + permissionless `claim(recipient)`)
+//!   ensure `settle()` and `reclaim()` ALWAYS free `Provider.encumbered` even if a classic payer
+//!   runs `AccountMerge` or freezes/limits their SAC trustline.
+//! * A-19 (F-04/F-06): Versioned `ML-DSA-44` keys live in `persistent()` storage (no 64 KB
+//!   instance bloat), have NO fail-open fallback, and support emergency `revoke_pq_key(ver)`.
+//! * A-20 (F-05): Dynamic SLA-aware `min_timeout = 12 + ceil(max_latency_ms / 4000)`.
+//! * A-21 (F-08): Provider `self_paused` lets retiring providers cleanly withdraw 100% of
+//!   unencumbered bond without overriding admin kill-switch (`paused`).
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address,
     Bytes, BytesN, Env,
@@ -39,17 +46,21 @@ pub enum Error {
     PromoLimitReached = 14,
     Unauthorized = 15,
     SlaSlippage = 16,
+    PqKeyRevoked = 17,
+    SponsoredDisabled = 18,
 }
 
 #[contracttype]
 #[derive(Clone)]
 pub enum Key {
     Admin,
+    PendingAdmin,
     Token,
-    PqKey,
     PqVersion,
     PqKeyVer(u32),
     Next,
+    Treasury,
+    Claimable(Address),
     Provider(Address),
     Escrow(u64),
     PromoSplit(u64),
@@ -65,7 +76,10 @@ pub struct Provider {
     pub max_latency_ms: u32,
     pub bond: i128,
     pub encumbered: i128,
+    pub sponsored_encumbered: i128,
     pub paused: bool,
+    pub self_paused: bool,
+    pub sponsored_enabled: bool,
     pub served: u32,
     pub breached: u32,
 }
@@ -76,14 +90,15 @@ pub struct Promo {
     pub pool: i128,
     pub admin_pool: i128,
     pub provider_pool: i128,
-    pub slashed_pool: i128,
+    pub admin_encumbered: i128,
+    pub admin_max_price: i128,
+    pub admin_max_latency_ms: u32,
     pub per_wallet: u32,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromoSplit {
-    pub from_slashed: i128,
     pub from_provider: i128,
     pub from_admin: i128,
 }
@@ -128,6 +143,8 @@ pub struct Settled {
     pub id: u64,
     pub state: u32,
     pub slashed: i128,
+    pub latency_ms: u32,
+    pub ok: bool,
 }
 
 #[contractevent]
@@ -136,11 +153,26 @@ pub struct PqKeyRotated {
     pub version: u32,
 }
 
+#[contractevent]
+pub struct PqKeyRevoked {
+    #[topic]
+    pub version: u32,
+}
+
+#[contractevent]
+pub struct Claimed {
+    #[topic]
+    pub recipient: Address,
+    pub amount: i128,
+}
+
 /// Bond slashed on an SLA breach = min(provider.bond, escrow.amount * SLASH_MULTIPLIER).
 const SLASH_MULTIPLIER: i128 = 2;
-/// Bounded escrow timeout (~1 min to ~30 min at 5s/ledger): stops 1-ledger extraction & 24h bond DoS.
+/// Base minimum timeout buffer + SLA ledger pacing (conservative 4s/ledger).
 const MIN_TIMEOUT_LEDGERS: u32 = 12;
 const MAX_TIMEOUT_LEDGERS: u32 = 360;
+/// Tighter timeout cap for permissionless sponsored trials (~3 min at 5s/ledger).
+const MAX_SPONSORED_TIMEOUT_LEDGERS: u32 = 36;
 /// Maximum allowed provider SLA (60 seconds).
 const MAX_PROVIDER_LATENCY_MS: u32 = 60_000;
 /// Core long-lived state TTL (~10 days threshold, ~30 days target at 5s/ledger).
@@ -170,39 +202,140 @@ fn bump_escrow(env: &Env, key: &Key) {
     env.storage().persistent().extend_ttl(key, ESCROW_TTL_THRESHOLD, ESCROW_TTL_EXTEND);
 }
 
+/// A-20: Minimum timeout scales with the provider's SLA so slow-but-valid calls never expire first.
+fn min_timeout_for(max_latency_ms: u32) -> u32 {
+    let sla_ledgers = max_latency_ms.saturating_add(3_999) / 4_000;
+    MIN_TIMEOUT_LEDGERS.saturating_add(sla_ledgers)
+}
+
+fn credit_claimable(env: &Env, recipient: &Address, amount: i128) -> Result<(), Error> {
+    if amount <= 0 {
+        return Ok(());
+    }
+    let key = Key::Claimable(recipient.clone());
+    let cur: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    let next = cur.checked_add(amount).ok_or(Error::BadParams)?;
+    env.storage().persistent().set(&key, &next);
+    bump_core(env, &key);
+    Ok(())
+}
+
+fn credit_treasury(env: &Env, amount: i128) -> Result<(), Error> {
+    if amount <= 0 {
+        return Ok(());
+    }
+    let key = Key::Treasury;
+    let cur: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    let next = cur.checked_add(amount).ok_or(Error::BadParams)?;
+    env.storage().persistent().set(&key, &next);
+    bump_core(env, &key);
+    Ok(())
+}
+
 #[contractimpl]
 impl OrbitEscrow {
     /// Atomic constructor (Soroban Protocol 30 / SDK 30): eliminates deploy-time init front-running.
     pub fn __constructor(env: Env, admin: Address, token: Address, pq_key: BytesN<1312>) {
         env.storage().instance().set(&Key::Admin, &admin);
         env.storage().instance().set(&Key::Token, &token);
-        env.storage().instance().set(&Key::PqKey, &pq_key);
         env.storage().instance().set(&Key::PqVersion, &1u32);
-        env.storage().instance().set(&Key::PqKeyVer(1), &pq_key);
         env.storage().instance().set(&Key::Next, &1u64);
+        let pq_k = Key::PqKeyVer(1);
+        env.storage().persistent().set(&pq_k, &pq_key);
+        bump_core(&env, &pq_k);
+        let tr_k = Key::Treasury;
+        env.storage().persistent().set(&tr_k, &0i128);
+        bump_core(&env, &tr_k);
         bump_instance(&env);
     }
 
+    /// Two-step admin transfer: step 1 (current admin proposes).
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        let admin: Address = env.storage().instance().get(&Key::Admin).ok_or(Error::NotInit)?;
+        admin.require_auth();
+        env.storage().instance().set(&Key::PendingAdmin, &new_admin);
+        bump_instance(&env);
+        Ok(())
+    }
+
+    /// Two-step admin transfer: step 2 (proposed admin accepts).
+    pub fn accept_admin(env: Env) -> Result<Address, Error> {
+        let pending: Address = env.storage().instance().get(&Key::PendingAdmin).ok_or(Error::Unauthorized)?;
+        pending.require_auth();
+        env.storage().instance().set(&Key::Admin, &pending);
+        env.storage().instance().remove(&Key::PendingAdmin);
+        bump_instance(&env);
+        Ok(pending)
+    }
+
     /// Rotate the post-quantum verifier key (admin only).
-    /// Versioned keys keep all in-flight open escrows settleable under their lock-time key version.
+    /// A-19: Stored in `persistent()` so unbounded rotations never bloat the 64 KB `instance()` entry.
     pub fn rotate_pq_key(env: Env, pq_key: BytesN<1312>) -> Result<u32, Error> {
         let admin: Address = env.storage().instance().get(&Key::Admin).ok_or(Error::NotInit)?;
         admin.require_auth();
         let cur: u32 = env.storage().instance().get(&Key::PqVersion).unwrap_or(1);
         let next = cur.checked_add(1).ok_or(Error::BadParams)?;
         env.storage().instance().set(&Key::PqVersion, &next);
-        env.storage().instance().set(&Key::PqKey, &pq_key);
-        env.storage().instance().set(&Key::PqKeyVer(next), &pq_key);
+        let pk_key = Key::PqKeyVer(next);
+        env.storage().persistent().set(&pk_key, &pq_key);
+        bump_core(&env, &pk_key);
         bump_instance(&env);
         PqKeyRotated { version: next }.publish(&env);
         Ok(next)
     }
 
+    /// Emergency revocation for a compromised PQ verifier key version (admin only).
+    /// Open escrows pinned to the revoked version cannot be settled/slashed and unwind via `reclaim()`.
+    pub fn revoke_pq_key(env: Env, version: u32) -> Result<(), Error> {
+        let admin: Address = env.storage().instance().get(&Key::Admin).ok_or(Error::NotInit)?;
+        admin.require_auth();
+        let pk_key = Key::PqKeyVer(version);
+        if !env.storage().persistent().has(&pk_key) {
+            return Err(Error::PqKeyRevoked);
+        }
+        env.storage().persistent().remove(&pk_key);
+        bump_instance(&env);
+        PqKeyRevoked { version }.publish(&env);
+        Ok(())
+    }
+
+    /// Admin withdraws protocol treasury funds (accumulated from sponsored SLA breaches).
+    pub fn withdraw_treasury(env: Env, recipient: Address, amount: i128) -> Result<i128, Error> {
+        let admin: Address = env.storage().instance().get(&Key::Admin).ok_or(Error::NotInit)?;
+        admin.require_auth();
+        if amount <= 0 {
+            return Err(Error::BadParams);
+        }
+        let key = Key::Treasury;
+        let cur: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount > cur {
+            return Err(Error::BadParams);
+        }
+        let rem = cur - amount;
+        // CEI: commit state before external token transfer
+        env.storage().persistent().set(&key, &rem);
+        bump_core(&env, &key);
+        bump_instance(&env);
+        token_client(&env)?.transfer(&env.current_contract_address(), &recipient, &amount);
+        Ok(rem)
+    }
+
+    /// Permissionless pull-over-push withdrawal: sends accrued refund/reclaim credits ONLY to `recipient`.
+    pub fn claim(env: Env, recipient: Address) -> Result<i128, Error> {
+        let key = Key::Claimable(recipient.clone());
+        let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount <= 0 {
+            return Err(Error::BadParams);
+        }
+        // CEI: zero credit before external token transfer
+        env.storage().persistent().remove(&key);
+        bump_instance(&env);
+        token_client(&env)?.transfer(&env.current_contract_address(), &recipient, &amount);
+        Claimed { recipient, amount }.publish(&env);
+        Ok(amount)
+    }
+
     /// Provider lists/updates a service and posts a bond backing its SLA.
-    /// - A-01: preserves `paused` state so paused providers cannot self-unpause.
-    /// - A-07: preserves `encumbered` bond reserved for open escrows.
-    /// - A-12: caps `max_latency_ms <= 60_000` ms.
-    /// - CEI: commits storage updates before external token transfer.
     pub fn register_provider(
         env: Env,
         provider: Address,
@@ -214,14 +347,22 @@ impl OrbitEscrow {
         if price <= 0 || max_latency_ms == 0 || max_latency_ms > MAX_PROVIDER_LATENCY_MS || bond < 0 {
             return Err(Error::BadParams);
         }
-        // Guard against both 2x slash and 3x (amount + slash) overflow during settle().
         price.checked_mul(SLASH_MULTIPLIER + 1).ok_or(Error::BadParams)?;
         let min_bond = price.checked_mul(SLASH_MULTIPLIER).ok_or(Error::BadParams)?;
         let key = Key::Provider(provider.clone());
         let prev: Option<Provider> = env.storage().persistent().get(&key);
-        let (served, breached, old_bond, encumbered, paused) = match prev {
-            Some(p) => (p.served, p.breached, p.bond, p.encumbered, p.paused),
-            None => (0, 0, 0, 0, false),
+        let (served, breached, old_bond, encumbered, sponsored_encumbered, paused, self_paused, sponsored_enabled) = match prev {
+            Some(p) => (
+                p.served,
+                p.breached,
+                p.bond,
+                p.encumbered,
+                p.sponsored_encumbered,
+                p.paused,
+                p.self_paused,
+                p.sponsored_enabled,
+            ),
+            None => (0, 0, 0, 0, 0, false, false, true),
         };
         let total_bond = old_bond.checked_add(bond).ok_or(Error::BadParams)?;
         let free_bond = total_bond.checked_sub(encumbered).ok_or(Error::BondTooLow)?;
@@ -236,7 +377,10 @@ impl OrbitEscrow {
                 max_latency_ms,
                 bond: total_bond,
                 encumbered,
+                sponsored_encumbered,
                 paused,
+                self_paused,
+                sponsored_enabled,
                 served,
                 breached,
             },
@@ -258,7 +402,6 @@ impl OrbitEscrow {
         let key = Key::Provider(provider.clone());
         let mut p: Provider = env.storage().persistent().get(&key).ok_or(Error::UnknownProvider)?;
         p.bond = p.bond.checked_add(amount).ok_or(Error::BadParams)?;
-        // CEI: commit state before external transfer
         env.storage().persistent().set(&key, &p);
         bump_core(&env, &key);
         bump_instance(&env);
@@ -268,7 +411,7 @@ impl OrbitEscrow {
 
     /// Withdraw unencumbered surplus bond.
     /// Active providers must keep at least `encumbered + 2 * price` in bond.
-    /// Paused providers with zero open escrows (`encumbered == 0`) may withdraw 100%.
+    /// Admin-paused OR self-paused providers may withdraw down to `encumbered` (100% when 0).
     pub fn withdraw_bond(env: Env, provider: Address, amount: i128) -> Result<i128, Error> {
         provider.require_auth();
         if amount <= 0 {
@@ -281,7 +424,7 @@ impl OrbitEscrow {
             return Err(Error::BondTooLow);
         }
         let free_after = remaining - p.encumbered;
-        if !p.paused {
+        if !p.paused && !p.self_paused {
             let min_bond = p.price.checked_mul(SLASH_MULTIPLIER).ok_or(Error::BadParams)?;
             if free_after < min_bond {
                 return Err(Error::BondTooLow);
@@ -296,9 +439,33 @@ impl OrbitEscrow {
         Ok(p.bond)
     }
 
-    /// Provider or admin funds a sponsor-isolated sponsored free-trial pool.
-    /// Audit CRIT-1 fix: admin deposits, provider deposits, and slashed SLA penalties are tracked
-    /// in separate buckets so sponsors can only ever withdraw their own unspent deposits.
+    /// A-21 (F-08): Provider self-pause for clean retirement without overriding admin kill-switch.
+    pub fn set_self_paused(env: Env, provider: Address, paused: bool) -> Result<(), Error> {
+        provider.require_auth();
+        let key = Key::Provider(provider);
+        let mut p: Provider = env.storage().persistent().get(&key).ok_or(Error::UnknownProvider)?;
+        p.self_paused = paused;
+        env.storage().persistent().set(&key, &p);
+        bump_core(&env, &key);
+        bump_instance(&env);
+        Ok(())
+    }
+
+    /// A-17 (F-02): Provider toggle to halt incoming sponsored calls without pausing paid traffic.
+    pub fn set_sponsored_enabled(env: Env, provider: Address, enabled: bool) -> Result<(), Error> {
+        provider.require_auth();
+        let key = Key::Provider(provider);
+        let mut p: Provider = env.storage().persistent().get(&key).ok_or(Error::UnknownProvider)?;
+        p.sponsored_enabled = enabled;
+        env.storage().persistent().set(&key, &p);
+        bump_core(&env, &key);
+        bump_instance(&env);
+        Ok(())
+    }
+
+    /// Fund a sponsor-isolated free-trial pool.
+    /// A-16: Admin deposits pin `admin_max_price` and `admin_max_latency_ms` to block price-inflation drains.
+    /// Providers cannot overwrite `per_wallet` while `admin_pool > 0 || admin_encumbered > 0`.
     pub fn fund_promo(
         env: Env,
         sponsor: Address,
@@ -316,24 +483,26 @@ impl OrbitEscrow {
             return Err(Error::BadParams);
         }
         let prov_key = Key::Provider(provider.clone());
-        if !env.storage().persistent().has(&prov_key) {
-            return Err(Error::UnknownProvider);
-        }
+        let p: Provider = env.storage().persistent().get(&prov_key).ok_or(Error::UnknownProvider)?;
         let pkey = Key::Promo(provider);
         let mut promo: Promo = env.storage().persistent().get(&pkey).unwrap_or(Promo {
             pool: 0,
             admin_pool: 0,
             provider_pool: 0,
-            slashed_pool: 0,
+            admin_encumbered: 0,
+            admin_max_price: 0,
+            admin_max_latency_ms: 0,
             per_wallet,
         });
         if is_admin {
             promo.admin_pool = promo.admin_pool.checked_add(amount).ok_or(Error::BadParams)?;
+            promo.admin_max_price = p.price;
+            promo.admin_max_latency_ms = p.max_latency_ms;
             promo.per_wallet = per_wallet;
         } else {
             promo.provider_pool = promo.provider_pool.checked_add(amount).ok_or(Error::BadParams)?;
-            // Preserve admin-configured per_wallet if admin has active funding in this pool
-            if promo.admin_pool == 0 {
+            // F-07 fix: block provider per_wallet overwrite if any admin funds exist or are in-flight
+            if promo.admin_pool == 0 && promo.admin_encumbered == 0 {
                 promo.per_wallet = per_wallet;
             }
         }
@@ -347,8 +516,7 @@ impl OrbitEscrow {
         Ok(promo)
     }
 
-    /// Withdraw unused promo deposits — strictly bounded to the caller's OWN sponsor bucket.
-    /// Slashed SLA penalties (`slashed_pool`) are NEVER withdrawable by anyone.
+    /// Withdraw unused promo deposits — strictly bounded to caller's OWN sponsor bucket.
     pub fn withdraw_promo(
         env: Env,
         sponsor: Address,
@@ -378,7 +546,6 @@ impl OrbitEscrow {
             promo.provider_pool -= amount;
         }
         promo.pool = promo.pool.checked_sub(amount).ok_or(Error::BadParams)?;
-        // CEI: commit state before external transfer
         env.storage().persistent().set(&pkey, &promo);
         bump_core(&env, &pkey);
         bump_instance(&env);
@@ -413,12 +580,6 @@ impl OrbitEscrow {
     }
 
     /// Lock funds for a paid API call.
-    /// Security invariants:
-    /// - Rejects self-dealing (`payer == provider`) and out-of-range timeouts (`12..=360`).
-    /// - Enforces unencumbered `p.bond - p.encumbered >= 2 * p.price` and reserves it.
-    /// - Enforces BOTH `p.price <= max_price` (`PriceSlippage`) AND `p.max_latency_ms <= max_latency_ms` (`SlaSlippage`).
-    /// - Snapshots `max_latency_ms` and `pq_key_version` into `Escrow`.
-    /// - Commits all storage writes before external token transfer (strict CEI).
     pub fn lock(
         env: Env,
         payer: Address,
@@ -429,12 +590,7 @@ impl OrbitEscrow {
         max_latency_ms: u32,
     ) -> Result<u64, Error> {
         payer.require_auth();
-        if payer == provider
-            || timeout_ledgers < MIN_TIMEOUT_LEDGERS
-            || timeout_ledgers > MAX_TIMEOUT_LEDGERS
-            || max_price <= 0
-            || max_latency_ms == 0
-        {
+        if payer == provider || max_price <= 0 || max_latency_ms == 0 {
             return Err(Error::BadParams);
         }
         let pkey = Key::Provider(provider.clone());
@@ -443,8 +599,12 @@ impl OrbitEscrow {
             .persistent()
             .get(&pkey)
             .ok_or(Error::UnknownProvider)?;
-        if p.paused {
+        if p.paused || p.self_paused {
             return Err(Error::Paused);
+        }
+        let min_timeout = min_timeout_for(p.max_latency_ms);
+        if timeout_ledgers < min_timeout || timeout_ledgers > MAX_TIMEOUT_LEDGERS {
+            return Err(Error::BadParams);
         }
         let required_bond = p.price.checked_mul(SLASH_MULTIPLIER).ok_or(Error::BadParams)?;
         let free_bond = p.bond.checked_sub(p.encumbered).ok_or(Error::BondTooLow)?;
@@ -468,6 +628,13 @@ impl OrbitEscrow {
             return Err(Error::BudgetExceeded);
         }
 
+        let pq_ver: u32 = env.storage().instance().get(&Key::PqVersion).unwrap_or(1);
+        let pq_key = Key::PqKeyVer(pq_ver);
+        if !env.storage().persistent().has(&pq_key) {
+            return Err(Error::PqKeyRevoked);
+        }
+        bump_core(&env, &pq_key);
+
         let id: u64 = env.storage().instance().get(&Key::Next).ok_or(Error::NotInit)?;
         let next_id = id.checked_add(1).ok_or(Error::BadParams)?;
         let expires_ledger = env
@@ -475,7 +642,6 @@ impl OrbitEscrow {
             .sequence()
             .checked_add(timeout_ledgers)
             .ok_or(Error::BadParams)?;
-        let pq_ver: u32 = env.storage().instance().get(&Key::PqVersion).unwrap_or(1);
 
         // CEI: commit all state mutations before external transfer
         p.encumbered = p.encumbered.checked_add(required_bond).ok_or(Error::BadParams)?;
@@ -507,9 +673,8 @@ impl OrbitEscrow {
     }
 
     /// Lock a free-trial call funded from the provider's sponsor-isolated promo pool.
-    /// Draws greedily from `slashed_pool` -> `provider_pool` -> `admin_pool` and records the exact
-    /// split so `reclaim()` restores each sponsor bucket cleanly while SLA breaches lock funds
-    /// permanently in non-withdrawable `slashed_pool`.
+    /// Draws from `provider_pool` first, then `admin_pool` (only if within admin-pinned caps).
+    /// Sponsored encumbrance is capped at <= 50% of bond and timeout <= 36 ledgers.
     pub fn lock_sponsored(
         env: Env,
         caller: Address,
@@ -520,12 +685,7 @@ impl OrbitEscrow {
         max_latency_ms: u32,
     ) -> Result<u64, Error> {
         caller.require_auth();
-        if caller == provider
-            || timeout_ledgers < MIN_TIMEOUT_LEDGERS
-            || timeout_ledgers > MAX_TIMEOUT_LEDGERS
-            || max_price <= 0
-            || max_latency_ms == 0
-        {
+        if caller == provider || max_price <= 0 || max_latency_ms == 0 {
             return Err(Error::BadParams);
         }
         let pkey = Key::Provider(provider.clone());
@@ -534,12 +694,24 @@ impl OrbitEscrow {
             .persistent()
             .get(&pkey)
             .ok_or(Error::UnknownProvider)?;
-        if p.paused {
+        if p.paused || p.self_paused {
             return Err(Error::Paused);
+        }
+        if !p.sponsored_enabled {
+            return Err(Error::SponsoredDisabled);
+        }
+        let min_timeout = min_timeout_for(p.max_latency_ms);
+        if timeout_ledgers < min_timeout || timeout_ledgers > MAX_SPONSORED_TIMEOUT_LEDGERS {
+            return Err(Error::BadParams);
         }
         let required_bond = p.price.checked_mul(SLASH_MULTIPLIER).ok_or(Error::BadParams)?;
         let free_bond = p.bond.checked_sub(p.encumbered).ok_or(Error::BondTooLow)?;
         if free_bond < required_bond {
+            return Err(Error::BondTooLow);
+        }
+        // A-17: Sponsored calls may encumber at most 50% of total bond so paid calls keep capacity
+        let new_sp_enc = p.sponsored_encumbered.checked_add(required_bond).ok_or(Error::BadParams)?;
+        if new_sp_enc > p.bond / 2 {
             return Err(Error::BondTooLow);
         }
         if p.price > max_price {
@@ -559,21 +731,35 @@ impl OrbitEscrow {
             return Err(Error::PromoLimitReached);
         }
 
-        // Deduct p.price across buckets: slashed_pool -> provider_pool -> admin_pool
+        // Deduct p.price across buckets: provider_pool -> admin_pool
         let mut rem = p.price;
-        let from_slashed = core::cmp::min(promo.slashed_pool, rem);
-        promo.slashed_pool -= from_slashed;
-        rem -= from_slashed;
         let from_provider = core::cmp::min(promo.provider_pool, rem);
         promo.provider_pool -= from_provider;
         rem -= from_provider;
         let from_admin = core::cmp::min(promo.admin_pool, rem);
+        if from_admin > 0 {
+            // A-16: Admin grant protection — block price hike or SLA weakening against admin_pool
+            if p.price > promo.admin_max_price {
+                return Err(Error::PriceSlippage);
+            }
+            if p.max_latency_ms > promo.admin_max_latency_ms {
+                return Err(Error::SlaSlippage);
+            }
+            promo.admin_encumbered = promo.admin_encumbered.checked_add(from_admin).ok_or(Error::BadParams)?;
+        }
         promo.admin_pool -= from_admin;
         rem -= from_admin;
         if rem != 0 {
             return Err(Error::PromoExhausted);
         }
         promo.pool -= p.price;
+
+        let pq_ver: u32 = env.storage().instance().get(&Key::PqVersion).unwrap_or(1);
+        let pq_key = Key::PqKeyVer(pq_ver);
+        if !env.storage().persistent().has(&pq_key) {
+            return Err(Error::PqKeyRevoked);
+        }
+        bump_core(&env, &pq_key);
 
         let id: u64 = env.storage().instance().get(&Key::Next).ok_or(Error::NotInit)?;
         let next_id = id.checked_add(1).ok_or(Error::BadParams)?;
@@ -582,9 +768,9 @@ impl OrbitEscrow {
             .sequence()
             .checked_add(timeout_ledgers)
             .ok_or(Error::BadParams)?;
-        let pq_ver: u32 = env.storage().instance().get(&Key::PqVersion).unwrap_or(1);
 
         p.encumbered = p.encumbered.checked_add(required_bond).ok_or(Error::BadParams)?;
+        p.sponsored_encumbered = new_sp_enc;
         env.storage().persistent().set(&pkey, &p);
         env.storage().persistent().set(&pr_key, &promo);
         env.storage().persistent().set(&ukey, &used.saturating_add(1));
@@ -608,10 +794,7 @@ impl OrbitEscrow {
         let ekey = Key::Escrow(id);
         let skey = Key::PromoSplit(id);
         env.storage().persistent().set(&ekey, &e);
-        env.storage().persistent().set(
-            &skey,
-            &PromoSplit { from_slashed, from_provider, from_admin },
-        );
+        env.storage().persistent().set(&skey, &PromoSplit { from_provider, from_admin });
         bump_escrow(&env, &ekey);
         bump_escrow(&env, &skey);
         bump_instance(&env);
@@ -621,8 +804,10 @@ impl OrbitEscrow {
     }
 
     /// Settle with a verifier-signed ML-DSA-44 outcome.
-    /// Verifies against the lock-time `pq_key_version` so key rotation never breaks in-flight calls.
-    /// On sponsored breach, both `e.amount` and `2x slash` go into non-withdrawable `slashed_pool`.
+    /// - A-19: Strict `persistent()` lookup for `e.pq_key_version` with NO fallback (`PqKeyRevoked`).
+    /// - A-16: On sponsored breach, `from_admin` returns to `admin_pool`; `from_provider + 2x slash`
+    ///   goes permanently to global `Key::Treasury` (never back to the breaching provider).
+    /// - A-18: On paid breach, `e.amount + slash` credits `Key::Claimable(e.payer)` (pull-over-push).
     pub fn settle(
         env: Env,
         id: u64,
@@ -641,10 +826,9 @@ impl OrbitEscrow {
         }
         let pq: BytesN<1312> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&Key::PqKeyVer(e.pq_key_version))
-            .or_else(|| env.storage().instance().get(&Key::PqKey))
-            .ok_or(Error::NotInit)?;
+            .ok_or(Error::PqKeyRevoked)?;
         let msg = attestation(&env, id, &e.request_hash, &response_hash, latency_ms, ok);
         env.crypto().ml_dsa_44_verify(&pq, &msg, &signature, &Bytes::from_slice(&env, b"orbit-v2"));
 
@@ -652,15 +836,30 @@ impl OrbitEscrow {
         let mut p: Provider = env.storage().persistent().get(&pkey).ok_or(Error::UnknownProvider)?;
         let enc = e.amount.checked_mul(SLASH_MULTIPLIER).ok_or(Error::BadParams)?;
         p.encumbered = p.encumbered.saturating_sub(enc);
-
-        let tc = token_client(&env)?;
-        let me = env.current_contract_address();
-
         if e.sponsored {
-            env.storage().persistent().remove(&Key::PromoSplit(id));
+            p.sponsored_encumbered = p.sponsored_encumbered.saturating_sub(enc);
         }
 
+        let split: Option<PromoSplit> = if e.sponsored {
+            let skey = Key::PromoSplit(id);
+            let s = env.storage().persistent().get(&skey);
+            env.storage().persistent().remove(&skey);
+            s
+        } else {
+            None
+        };
+
         if ok && latency_ms <= e.max_latency_ms {
+            if let Some(s) = split {
+                if s.from_admin > 0 {
+                    let pr_key = Key::Promo(e.provider.clone());
+                    if let Some(mut promo) = env.storage().persistent().get::<Key, Promo>(&pr_key) {
+                        promo.admin_encumbered = promo.admin_encumbered.saturating_sub(s.from_admin);
+                        env.storage().persistent().set(&pr_key, &promo);
+                        bump_core(&env, &pr_key);
+                    }
+                }
+            }
             p.served = p.served.saturating_add(1);
             e.state = State::Released;
             env.storage().persistent().set(&pkey, &p);
@@ -668,7 +867,7 @@ impl OrbitEscrow {
             bump_core(&env, &pkey);
             bump_escrow(&env, &ekey);
             bump_instance(&env);
-            tc.transfer(&me, &e.provider, &e.amount);
+            token_client(&env)?.transfer(&env.current_contract_address(), &e.provider, &e.amount);
         } else {
             let slash = core::cmp::min(p.bond, enc);
             p.bond -= slash;
@@ -681,30 +880,45 @@ impl OrbitEscrow {
             bump_escrow(&env, &ekey);
             bump_instance(&env);
 
-            let total_refund = e.amount.checked_add(slash).ok_or(Error::BadParams)?;
             if e.sponsored {
-                let pr_key = Key::Promo(e.provider.clone());
-                let mut promo: Promo = env.storage().persistent().get(&pr_key).unwrap_or(Promo {
-                    pool: 0,
-                    admin_pool: 0,
-                    provider_pool: 0,
-                    slashed_pool: 0,
-                    per_wallet: 1,
-                });
-                // Non-withdrawable slashed_pool: prevents breaching provider from self-recovering slash!
-                promo.slashed_pool = promo.slashed_pool.checked_add(total_refund).ok_or(Error::BadParams)?;
-                promo.pool = promo.pool.checked_add(total_refund).ok_or(Error::BadParams)?;
-                env.storage().persistent().set(&pr_key, &promo);
-                bump_core(&env, &pr_key);
+                let (from_provider, from_admin) = match split {
+                    Some(s) => (s.from_provider, s.from_admin),
+                    None => (e.amount, 0),
+                };
+                if from_admin > 0 {
+                    let pr_key = Key::Promo(e.provider.clone());
+                    if let Some(mut promo) = env.storage().persistent().get::<Key, Promo>(&pr_key) {
+                        promo.admin_encumbered = promo.admin_encumbered.saturating_sub(from_admin);
+                        promo.admin_pool = promo.admin_pool.checked_add(from_admin).ok_or(Error::BadParams)?;
+                        promo.pool = promo.pool.checked_add(from_admin).ok_or(Error::BadParams)?;
+                        env.storage().persistent().set(&pr_key, &promo);
+                        bump_core(&env, &pr_key);
+                    } else {
+                        credit_treasury(&env, from_admin)?;
+                    }
+                }
+                // A-16: Permanently route from_provider + 2x slash to protocol Treasury
+                let to_treasury = from_provider.checked_add(slash).ok_or(Error::BadParams)?;
+                credit_treasury(&env, to_treasury)?;
+
+                // A-17 (F-10): Refund caller's promo quota on verified provider SLA breach
+                let ukey = Key::PromoUsed(e.payer.clone(), e.provider.clone());
+                let used: u32 = env.storage().persistent().get(&ukey).unwrap_or(0);
+                if used > 0 {
+                    env.storage().persistent().set(&ukey, &(used - 1));
+                    bump_core(&env, &ukey);
+                }
             } else {
-                tc.transfer(&me, &e.payer, &total_refund);
+                // A-18 (F-03): Pull-over-push refund credit (never traps encumbrance release)
+                let total_refund = e.amount.checked_add(slash).ok_or(Error::BadParams)?;
+                credit_claimable(&env, &e.payer, total_refund)?;
             }
         }
-        Settled { id, state: e.state as u32, slashed: e.slashed }.publish(&env);
+        Settled { id, state: e.state as u32, slashed: e.slashed, latency_ms, ok }.publish(&env);
         Ok(e.state)
     }
 
-    /// No signed outcome in time: payer (or exact sponsor promo buckets) reclaims funds and releases encumbrance.
+    /// No signed outcome in time: releases encumbrance and restores sponsor buckets or payer Claimable.
     pub fn reclaim(env: Env, id: u64) -> Result<(), Error> {
         let ekey = Key::Escrow(id);
         let mut e: Escrow = env.storage().persistent().get(&ekey).ok_or(Error::UnknownEscrow)?;
@@ -718,6 +932,9 @@ impl OrbitEscrow {
         if let Some(mut p) = env.storage().persistent().get::<Key, Provider>(&pkey) {
             let enc = e.amount.checked_mul(SLASH_MULTIPLIER).ok_or(Error::BadParams)?;
             p.encumbered = p.encumbered.saturating_sub(enc);
+            if e.sponsored {
+                p.sponsored_encumbered = p.sponsored_encumbered.saturating_sub(enc);
+            }
             env.storage().persistent().set(&pkey, &p);
             bump_core(&env, &pkey);
         }
@@ -728,30 +945,29 @@ impl OrbitEscrow {
         bump_instance(&env);
 
         if e.sponsored {
-            let pr_key = Key::Promo(e.provider.clone());
-            let mut promo: Promo = env.storage().persistent().get(&pr_key).unwrap_or(Promo {
-                pool: 0,
-                admin_pool: 0,
-                provider_pool: 0,
-                slashed_pool: 0,
-                per_wallet: 1,
-            });
             let skey = Key::PromoSplit(id);
-            if let Some(split) = env.storage().persistent().get::<Key, PromoSplit>(&skey) {
-                promo.slashed_pool = promo.slashed_pool.checked_add(split.from_slashed).ok_or(Error::BadParams)?;
-                promo.provider_pool = promo.provider_pool.checked_add(split.from_provider).ok_or(Error::BadParams)?;
-                promo.admin_pool = promo.admin_pool.checked_add(split.from_admin).ok_or(Error::BadParams)?;
-                env.storage().persistent().remove(&skey);
+            let split: Option<PromoSplit> = env.storage().persistent().get(&skey);
+            env.storage().persistent().remove(&skey);
+            let pr_key = Key::Promo(e.provider.clone());
+            if let Some(s) = split {
+                if let Some(mut promo) = env.storage().persistent().get::<Key, Promo>(&pr_key) {
+                    promo.provider_pool = promo.provider_pool.checked_add(s.from_provider).ok_or(Error::BadParams)?;
+                    promo.admin_pool = promo.admin_pool.checked_add(s.from_admin).ok_or(Error::BadParams)?;
+                    promo.admin_encumbered = promo.admin_encumbered.saturating_sub(s.from_admin);
+                    promo.pool = promo.pool.checked_add(e.amount).ok_or(Error::BadParams)?;
+                    env.storage().persistent().set(&pr_key, &promo);
+                    bump_core(&env, &pr_key);
+                } else {
+                    credit_treasury(&env, e.amount)?;
+                }
             } else {
-                promo.slashed_pool = promo.slashed_pool.checked_add(e.amount).ok_or(Error::BadParams)?;
+                credit_treasury(&env, e.amount)?;
             }
-            promo.pool = promo.pool.checked_add(e.amount).ok_or(Error::BadParams)?;
-            env.storage().persistent().set(&pr_key, &promo);
-            bump_core(&env, &pr_key);
         } else {
-            token_client(&env)?.transfer(&env.current_contract_address(), &e.payer, &e.amount);
+            // A-18 (F-03): Pull-over-push reclaim credit
+            credit_claimable(&env, &e.payer, e.amount)?;
         }
-        Settled { id, state: e.state as u32, slashed: 0 }.publish(&env);
+        Settled { id, state: e.state as u32, slashed: 0, latency_ms: 0, ok: false }.publish(&env);
         Ok(())
     }
 
@@ -775,8 +991,20 @@ impl OrbitEscrow {
         env.storage().persistent().get(&Key::Budget(payer)).unwrap_or(0)
     }
 
+    pub fn claimable(env: Env, recipient: Address) -> i128 {
+        env.storage().persistent().get(&Key::Claimable(recipient)).unwrap_or(0)
+    }
+
+    pub fn treasury(env: Env) -> i128 {
+        env.storage().persistent().get(&Key::Treasury).unwrap_or(0)
+    }
+
     pub fn pq_version(env: Env) -> u32 {
         env.storage().instance().get(&Key::PqVersion).unwrap_or(1)
+    }
+
+    pub fn pq_key_active(env: Env, version: u32) -> bool {
+        env.storage().persistent().has(&Key::PqKeyVer(version))
     }
 
     pub fn next_id(env: Env) -> u64 {
