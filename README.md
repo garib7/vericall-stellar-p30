@@ -61,8 +61,23 @@ Measured directly via Soroban RPC + `stellar xdr decode` on Testnet v2.2 contrac
 ## Live proof (Stellar Testnet, v2.2 contract `CCHMM3IUVZKQUHKM5KPRT4P7KOAIFZEHUNTNNWOCJMHAIJHZWDPC3UWK`)
 [Contract on Stellar Expert](https://stellar.expert/explorer/testnet/contract/CCHMM3IUVZKQUHKM5KPRT4P7KOAIFZEHUNTNNWOCJMHAIJHZWDPC3UWK)
 
-*Live v2.2 E2E proof table populated immediately after Vercel deployment verification.*
-*(Previous runs: [v2.1](docs/E2E_RUN_V2_1_2026-12-23.md) · [v2](docs/E2E_RUN_V2_2026-12-22.md) · [v1](docs/E2E_RUN_2026-12-22.md))*
+| Escrow # | Scenario | Result | Transaction |
+|---|---|---|---|
+| 1 | CAP-0087 `ML-DSA-44` benchmark (`settle()` 3.04% CPU) | `Released` (`0.00207 XLM` resource fee) | [settle](https://stellar.expert/explorer/testnet/tx/f5f22220a2bc3be9fe80e1e5fb41789d943b1be4c75e974f6348653c42dbd929) |
+| 2 | HTTP 402 `GET /api/x402/oracle` (`X-PAYMENT: demo`) | **`402` → `200`** + `Released` (394 ms) | [settle](https://stellar.expert/explorer/testnet/tx/34bd442ff4d097bdadd01184b4fd2a65037de1a0bd507bca462ed701f5f6b67f) |
+| 3 | Healthy BTC oracle (5/5 exchanges, 157 ms) | `Released` | [settle](https://stellar.expert/explorer/testnet/tx/671e8e12a57df7b91b8aabed0da011f918ae81b039714cd86a9b30beac6006cb) |
+| 4 | Istanbul weather quorum (3/3 agencies, 413 ms) | `Released` | [settle](https://stellar.expert/explorer/testnet/tx/e43d465bbf488dfb477a19d688f0231d5843e84ac8ae1dc110b82e1cfcded5a4) |
+| 5 | Provider too slow (4421 ms > 3500 ms SLA) | `Refunded` + **1.00 XLM slashed** | [settle](https://stellar.expert/explorer/testnet/tx/b35b6ec771eeeb5a3b5063e99d7ee5dff1c5a4a03a1b42cead970cc9dd1de493) |
+| 6 | Sensor drift (quorum mismatch, 311 ms) | `Refunded` + **0.70 XLM slashed** | [settle](https://stellar.expert/explorer/testnet/tx/d818732d26af589116da93e843a37b5eb99de1f6a7d070b1f36b333c6ed98402) |
+| 7 | **1 bit flipped** in 2420 B `ML-DSA-44` signature | Rejected: `Error(Crypto, InvalidInput)` (`1.00 XLM` encumbered) | [lock](https://stellar.expert/explorer/testnet/tx/283aede67c7c9766ed37e618dd1090c9e44582857ebb1e279c671e5094246ef6) |
+| 8 | Custom API (`open.er-api.com`, socket-pinned) | `Released` on `custom` sandbox (302 ms) | [settle](https://stellar.expert/explorer/testnet/tx/243880af63f4add962ed82595a970d5c47056392ed5b5a8aa63a072e30af8287) |
+| 9 | Custom API (missing field) | `Refunded` + **0.50 XLM slashed** (`oracle` untouched) | [settle](https://stellar.expert/explorer/testnet/tx/e5072400c0da05911e3d1e3136c66c711f930c0c8c8f52ca622b66829484aa47) |
+| 10 | Sponsored Free Trial (`lock_sponsored`, weather) | `Released` (pool `35.00` → `34.65 XLM`) | [settle](https://stellar.expert/explorer/testnet/tx/6be49a9db597c160964c95949942a439a095d92ef0ba1399728c593257b80146) |
+| 11 | **Non-custodial user wallet** (`/api/wallet/prepare-lock` → signed v17 XDR → `/complete`) | `Released` (421 ms, exact **`-0.5000 XLM`** delta) | [settle](https://stellar.expert/explorer/testnet/tx/10e6d4fdff231b9831466157b8f32af3b4e34a0f672f944fec6c3ca52ce379a9) |
+| — | CSRF `text/plain` (`415`), SSRF `169.254.169.254`/`[::ffff:7f00:1]`/`localhost.` (`400`), raw `set_paused` (`403`) | All blocked | — |
+| — | Round-trip SpendGuard (`test_budget_guard`) & Kill-Switch (`test_kill_switch`) | Blocked `#9` / `#10` + auto-reset/resumed | [budget](https://stellar.expert/explorer/testnet/tx/722fbcfc2d148bfce9d8f9320b11fbd6d38626ca5a0e1b935974beba21400550) · [resume](https://stellar.expert/explorer/testnet/tx/d7a751c9f5e522950b6551f62bd23e27e16e7e1434502be5baf26ed716511dc5) |
+
+Full verification log: [docs/E2E_RUN_V2_2_2026-12-31.md](docs/E2E_RUN_V2_2_2026-12-31.md) (previous runs: [v2.1](docs/E2E_RUN_V2_1_2026-12-23.md) · [v2](docs/E2E_RUN_V2_2026-12-22.md) · [v1](docs/E2E_RUN_2026-12-22.md)).
 
 ## Repo layout
 - `contracts/orbit-escrow` — Hardened Soroban v2.2 contract + **34 unit & adversarial tests** (`cargo test`)
