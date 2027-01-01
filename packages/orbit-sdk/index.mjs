@@ -192,11 +192,16 @@ export class OrbitClient {
     });
   }
 
-  /** Call any public HTTPS JSON API through the SSRF-safe sandbox gateway. */
-  callCustomApi(url, requiredFields = []) {
+  /** Call any public HTTPS JSON API through the SSRF-safe sandbox gateway with optional spend/SLA ceilings. */
+  callCustomApi(url, requiredFields = [], opts = {}) {
+    const body = { url, requiredFields: normalizeFields(requiredFields) };
+    if (opts && typeof opts === "object") {
+      if (opts.maxPriceXlm !== undefined) body.maxPriceXlm = opts.maxPriceXlm;
+      if (opts.maxLatencyMs !== undefined) body.maxLatencyMs = opts.maxLatencyMs;
+    }
     return this._request("/api/custom", {
       method: "POST",
-      body: { url, requiredFields: normalizeFields(requiredFields) },
+      body,
     });
   }
 

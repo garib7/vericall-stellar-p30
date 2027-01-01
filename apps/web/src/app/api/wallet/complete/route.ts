@@ -239,6 +239,7 @@ export async function POST(req: Request) {
       data,
       agentDeltaStroops: netDelta.toString(),
       callFeeStroops: sponsored ? "0" : lockedAmount.toString(),
+      prepareTokenVerified: Boolean(tokenClaims),
       providerStats: JSON.parse(JSON.stringify(prov, (_, x) => (typeof x === "bigint" ? x.toString() : x))),
       ledger: await ledgerNow(),
     });

@@ -81,6 +81,8 @@ export interface X402ProviderEntry {
   adminPoolXlm?: number;
   providerPoolXlm?: number;
   promoPerWallet: number;
+  operatorType?: string;
+  sponsorDisclosure?: string;
 }
 
 export interface X402AcceptEntry {
@@ -120,6 +122,13 @@ export interface X402Manifest {
     emergencyRevocation?: boolean;
   };
   security: Record<string, unknown>;
+  disclosure?: {
+    environment: string;
+    operatorModel: string;
+    selectionPolicy: string;
+    verifierTrust: string;
+    promptSafety: string;
+  };
   endpoints: Record<string, string>;
   providers: Record<string, X402ProviderEntry>;
   ledger: number;
@@ -160,6 +169,9 @@ export interface RunResult {
   steps: OrbitStep[];
   data: ProviderBody;
   customPreview?: string | null;
+  untrustedExternalData?: boolean;
+  securityNotice?: string;
+  prepareTokenVerified?: boolean;
   agentDeltaStroops: string;
   callFeeStroops?: string;
   providerStats?: OnchainProviderStats;
@@ -201,10 +213,16 @@ export interface EscrowAuditEntry {
   slashedStroops: string;
   slashedXlm: number;
   maxLatencyMs?: number;
+  pqKeyVersion?: number;
   state: EscrowState;
   sponsored: boolean;
   expiresLedger: number;
   requestHash: string;
+  attribution?: {
+    verifierKeyVersion: number;
+    liabilityModel: string;
+    settledBy: string;
+  };
 }
 
 export interface EscrowsResponse {
@@ -272,7 +290,11 @@ export declare class OrbitClient {
   fetchWith402(provider?: ProviderName, paymentHeader?: string): Promise<X402HandshakeResult>;
   runScenario(provider: "oracle", fault?: "none" | "slow" | "forge"): Promise<RunResult>;
   runScenario(provider: "weather", fault?: FaultMode): Promise<RunResult>;
-  callCustomApi(url: string, requiredFields?: string[] | string | null): Promise<RunResult>;
+  callCustomApi(
+    url: string,
+    requiredFields?: string[] | string | null,
+    opts?: { maxPriceXlm?: number; maxLatencyMs?: number }
+  ): Promise<RunResult>;
   runSponsored(provider: ProviderName): Promise<RunResult>;
   testBudgetGuard(perCallMaxXlm?: number): Promise<ControlResult>;
   testKillSwitch(provider?: ProviderName): Promise<ControlResult>;

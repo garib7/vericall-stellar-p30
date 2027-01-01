@@ -58,7 +58,7 @@ Measured in-process via Soroban RPC envelope XDR on Testnet v2.3 contract `CBMTT
   - **Dynamic SLA Timeout, Provider Exit & Two-Step Admin (`A-20`..`A-21`):** `min_timeout = 12 + ceil(SLA / 4000)`, `set_self_paused()`, `propose_admin()` / `accept_admin()`, enriched `Settled` event
 - **Web/API, Freighter 6/6 XDR Guard & Ecosystem Hardening (`59` CI tests):**
   - Complete 6/6 `ScVal.type` + `op.auth` + `fee` + `memo` + `payer == source` validation (`xdr-guard.ts`) + HMAC `prepareToken` + UI slippage ceilings + deterministic `Wallet Δ`
-  - Socket-pinned HTTPS SSRF + **wall-clock Slowloris timeout** (`pinnedHttpsGet` tested with live ephemeral TLS server on CI)
+  - Socket-pinned HTTPS SSRF + **wall-clock Slowloris timeout** (`pinnedHttpsGet` tested with live ephemeral TLS server on CI) + **v2.3.1** prompt-injection framing (`untrustedExternalData`), caller-side `maxPriceXlm`/`maxLatencyMs` ceilings on `/api/custom`, `pqKeyVersion` attribution on `/api/escrows`, `prepareTokenVerified` on `/api/wallet/complete`, and transparent operator/sponsor `disclosure` on `/.well-known/x402`
   - Fixed OpenGraph social card (`/opengraph-image` HTTP 200 PNG with exact v2.3 metrics)
   - Browser/Edge-safe `@orbit-escrow/sdk@2.3.0` (6/6 + strict `tsc .d.ts`), hardened `@orbit-escrow/mcp@2.3.0` (1 MiB frame cap, `EPIPE`, JSON-RPC 2.0, SDK + standalone fallback 2/2), 6-language UI (`EN`, `TR`, `ZH`, `ES`, `RU`, `JA`), MIT `LICENSE`
 

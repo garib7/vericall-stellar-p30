@@ -8,6 +8,7 @@ type RawEscrow = {
   provider: string;
   amount: bigint | number | string;
   max_latency_ms?: number;
+  pq_key_version?: number;
   request_hash: Uint8Array | Buffer | number[] | string;
   expires_ledger: number;
   state: unknown;
@@ -73,6 +74,8 @@ export async function GET(req: Request) {
         if (!raw) return null;
         const amountStroops = BigInt(raw.amount).toString();
         const slashedStroops = BigInt(raw.slashed ?? 0).toString();
+        const sponsored = Boolean(raw.sponsored);
+        const pqKeyVersion = Number(raw.pq_key_version ?? 1);
         return {
           id: String(id),
           payer: raw.payer,
@@ -83,10 +86,18 @@ export async function GET(req: Request) {
           slashedStroops,
           slashedXlm: Number(slashedStroops) / 1e7,
           maxLatencyMs: Number(raw.max_latency_ms ?? 0),
+          pqKeyVersion,
           state: stateName(raw.state),
-          sponsored: Boolean(raw.sponsored),
+          sponsored,
           expiresLedger: Number(raw.expires_ledger ?? 0),
           requestHash: toHex(raw.request_hash),
+          attribution: {
+            verifierKeyVersion: pqKeyVersion,
+            liabilityModel: sponsored
+              ? "provider-bond-slashed-to-treasury-admin-principal-restored"
+              : "provider-bond-2x-slashed-to-payer-claimable",
+            settledBy: "CAP-0087 ML-DSA-44",
+          },
         };
       })
     );

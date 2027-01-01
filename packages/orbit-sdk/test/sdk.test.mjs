@@ -92,13 +92,21 @@ test("POST methods normalize null requiredFields, validate reclaim IDs, and supp
   const client = new OrbitClient({ baseUrl: "https://orbit.test", fetchImpl });
 
   await client.callCustomApi("https://open.er-api.com/v6/latest/USD", null);
-  await client.callCustomApi("https://open.er-api.com/v6/latest/USD", [" result ", "", "rates.TRY"]);
+  await client.callCustomApi("https://open.er-api.com/v6/latest/USD", [" result ", "", "rates.TRY"], {
+    maxPriceXlm: 0.5,
+    maxLatencyMs: 5000,
+  });
   await client.reclaim(42n);
   await client.prepareWalletLock({ payer: "GPAYER", provider: "oracle", sponsored: true });
   await client.completeWalletLock({ signedXdr: "AAAA", requestHashHex: "a".repeat(64), prepareToken: "tok" });
 
   assert.deepEqual(JSON.parse(calls[0].init.body).requiredFields, []);
-  assert.deepEqual(JSON.parse(calls[1].init.body).requiredFields, ["result", "rates.TRY"]);
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    url: "https://open.er-api.com/v6/latest/USD",
+    requiredFields: ["result", "rates.TRY"],
+    maxPriceXlm: 0.5,
+    maxLatencyMs: 5000,
+  });
   assert.deepEqual(JSON.parse(calls[2].init.body), { id: "42" });
   assert.equal(calls[3].url, "https://orbit.test/api/wallet/prepare-lock");
   assert.equal(calls[4].url, "https://orbit.test/api/wallet/complete");

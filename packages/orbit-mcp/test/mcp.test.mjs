@@ -88,11 +88,18 @@ async function runSuite(forceInline) {
       [4, "orbit_get_state", { payer: "GTEST" }],
       [5, "orbit_list_escrows", { limit: 5 }],
       [6, "orbit_call_provider", { provider: "oracle", fault: "none" }],
-      [7, "orbit_call_custom_api", { url: "https://open.er-api.com/v6/latest/USD", requiredFields: ["result"] }],
+      [7, "orbit_call_custom_api", { url: "https://open.er-api.com/v6/latest/USD", requiredFields: ["result"], maxPriceXlm: 0.5, maxLatencyMs: 5000 }],
       [8, "orbit_run_sponsored", { provider: "weather" }],
     ]) {
       const r = await sendReq(id, "tools/call", { name, arguments: args });
       assert.equal(r.result.isError, false, `${name} failed`);
+      if (name === "orbit_call_custom_api") {
+        const framed = JSON.parse(r.result.content[0].text);
+        assert.equal(framed.untrustedExternalData, true);
+        assert.equal(framed.contentTrust, "external-untrusted");
+        assert.match(framed.securityNotice, /untrusted data/i);
+        assert.equal(framed.result.escrowId, "100");
+      }
     }
 
     // Strict -32602 validation checks
@@ -104,6 +111,10 @@ async function runSuite(forceInline) {
     assert.equal(badDrift.error.code, -32602);
     const badUnknown = await sendReq(12, "tools/call", { name: "does_not_exist", arguments: {} });
     assert.equal(badUnknown.error.code, -32602);
+    const badCustomCap = await sendReq(14, "tools/call", { name: "orbit_call_custom_api", arguments: { url: "https://open.er-api.com/v6/latest/USD", maxPriceXlm: -1 } });
+    assert.equal(badCustomCap.error.code, -32602);
+    const badCustomSla = await sendReq(15, "tools/call", { name: "orbit_call_custom_api", arguments: { url: "https://open.er-api.com/v6/latest/USD", maxLatencyMs: 999999 } });
+    assert.equal(badCustomSla.error.code, -32602);
     const unkMethod = await sendReq(13, "does/not/exist", {});
     assert.equal(unkMethod.error.code, -32601);
 
